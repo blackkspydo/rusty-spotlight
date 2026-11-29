@@ -13,15 +13,19 @@ cargo build --release
 
 # Build the optional on-device Apple Intelligence helper when swiftc is available.
 HELPER=""
+rm -f target/release/rusty-spotlight-ai
 if command -v swiftc >/dev/null 2>&1; then
   ARCH="$(uname -m)"
+  SDK="$(xcrun --show-sdk-path 2>/dev/null || true)"
   EXTRA=""
-  if [ "$ARCH" = "arm64" ]; then
+  if [ "$ARCH" = "arm64" ] && [ -n "$SDK" ] && [ -d "$SDK/System/Library/Frameworks/FoundationModels.framework" ]; then
     EXTRA="-Xlinker -weak_framework -Xlinker FoundationModels"
   fi
   # shellcheck disable=SC2086
-  if swiftc -O -parse-as-library -target "${ARCH}-apple-macos14.0" $EXTRA scripts/apple-ai.swift -o target/release/rusty-spotlight-ai 2>/dev/null; then
+  if swiftc -O -parse-as-library -target "${ARCH}-apple-macos14.0" $EXTRA scripts/apple-ai.swift -o target/release/rusty-spotlight-ai; then
     HELPER="target/release/rusty-spotlight-ai"
+  else
+    echo "Warning: could not build Apple Intelligence helper; continuing without it." >&2
   fi
 fi
 

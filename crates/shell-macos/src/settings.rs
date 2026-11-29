@@ -58,6 +58,7 @@ struct Controls {
     currency: Option<Retained<NSPopUpButton>>,
     ask_picker: Option<Retained<NSButton>>,
     ask_status: Option<Retained<NSTextField>>,
+    ask_priority_scroll: Option<Retained<NSScrollView>>,
     ask_priority_box: Option<Retained<NSView>>,
     /// One switch per plugin, in `plugins::all()`'s order.
     plugins: Vec<Retained<NSSwitch>>,
@@ -1017,6 +1018,11 @@ fn ask_picker_title(ask_cfg: &config::Ask, scope: ask::Scope, apple: &apple_ai::
 /// Refresh the Default AI button, Apple Intelligence status line, installed-provider
 /// priority list, and Scripts composer chip.
 fn sync_ask_ui(config: &config::Config) {
+    let has_ui = CONTROLS.with_borrow(|c| c.ask_picker.is_some())
+        || SCRIPT_PANE.with_borrow(Option::is_some);
+    if !has_ui {
+        return;
+    }
     let Some(mtm) = MainThreadMarker::new() else { return };
     let apple = apple_ai::status();
     let ask_on = crate::plugins::is_on(config, "ask");
@@ -1044,21 +1050,27 @@ fn sync_ask_ui(config: &config::Config) {
             for sub in container.subviews().iter() {
                 sub.removeFromSuperview();
             }
-            let bounds = container.bounds();
-            let w = bounds.size.width;
-            let h = bounds.size.height;
+            let view_size = c
+                .ask_priority_scroll
+                .as_ref()
+                .map(|s| s.contentSize())
+                .unwrap_or_else(|| container.bounds().size);
+            let w = view_size.width;
+            let row_h = 34.0;
+            let h = if order.is_empty() {
+                view_size.height
+            } else {
+                (8.0 + order.len() as f64 * (row_h + 4.0) + 4.0).max(view_size.height)
+            };
+            container.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(w, h)));
             if order.is_empty() {
                 let empty = label("No installed providers detected. Install claude, codex, or grok, or turn on Apple Intelligence.", 11.5, true, mtm);
                 empty.setFrame(NSRect::new(NSPoint::new(12.0, (h - 32.0) / 2.0), NSSize::new(w - 24.0, 32.0)));
                 container.addSubview(&empty);
             } else {
                 let t = target();
-                let row_h = 34.0;
                 for (i, id) in order.iter().enumerate() {
                     let y_top = 8.0 + i as f64 * (row_h + 4.0);
-                    if y_top + row_h > h - 4.0 {
-                        break;
-                    }
                     let y = h - y_top - row_h;
                     let card = rounded_box(6.0, mtm);
                     card.setFillColor(&NSColor::labelColor().colorWithAlphaComponent(0.055));
@@ -1070,7 +1082,7 @@ fn sync_ask_ui(config: &config::Config) {
                     rank.setFrame(NSRect::new(NSPoint::new(16.0, y + 9.0), NSSize::new(22.0, 16.0)));
                     container.addSubview(&rank);
 
-                    let name_text = if id == apple_ai::PROVIDER_ID {
+                    let name_text = if id.eq_ignore_ascii_case(apple_ai::PROVIDER_ID) {
                         format!("{}  (On-device)", ask::provider_display_name(id))
                     } else {
                         ask::provider_display_name(id)
@@ -1106,6 +1118,7 @@ fn sync_ask_ui(config: &config::Config) {
                     container.addSubview(&down);
                 }
             }
+            container.scrollPoint(NSPoint::new(0.0, h));
         }
     });
 
@@ -1165,7 +1178,6 @@ fn open_ask_picker(anchor: &NSButton, scope: ask::Scope) {
                     }
                 }
             }
-            sync();
         },
         mtm,
     );
@@ -1185,7 +1197,6 @@ fn move_ask_priority(index: usize, delta: isize) {
         save("ask priority", || {
             config::set_table_value("ask", "priority", &config::quote_list(&updated))
         });
-        sync();
     }
 }
 
@@ -1588,13 +1599,20 @@ fn plugin_pane(index: usize, meta: &crate::plugins::Meta, mtm: MainThreadMarker)
             prio_frame.setBorderWidth(1.0);
             prio_frame.setBorderColor(&NSColor::labelColor().colorWithAlphaComponent(0.12));
             f.place(&prio_frame, f.control_x(), f.y, prio_w, prio_h);
+            let prio_scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), NSRect::ZERO);
+            prio_scroll.setDrawsBackground(false);
+            prio_scroll.setBorderType(NSBorderType::NoBorder);
+            prio_scroll.setHasVerticalScroller(true);
+            prio_scroll.setAutohidesScrollers(true);
             let prio_box = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
-            f.place(&prio_box, f.control_x(), f.y, prio_w, prio_h);
+            prio_scroll.setDocumentView(Some(&prio_box));
+            f.place(&prio_scroll, f.control_x(), f.y, prio_w, prio_h);
             f.y += prio_h;
             f.note("Fallback order among installed providers when Default AI is Auto or a saved CLI is missing. Use “?codex” or “?apple” per query.");
             CONTROLS.with_borrow_mut(|c| {
                 c.ask_picker = Some(ask_picker);
                 c.ask_status = Some(ask_status);
+                c.ask_priority_scroll = Some(prio_scroll);
                 c.ask_priority_box = Some(prio_box);
             });
         }
@@ -2357,7 +2375,9 @@ fn script_send() {
         match scripts::prompt_compact(&code, prog_ref, &earlier, &message, true) {
             Ok((inst, body)) => {
                 let retry = if !earlier.is_empty() {
-                    scripts::prompt_compact(&code, prog_ref, &[], &message, false).ok()
+                    scripts::prompt_compact(&code, prog_ref, &[], &message, false)
+                        .ok()
+                        .filter(|(ri, rb)| ri != &inst || rb != &body)
                 } else {
                     None
                 };
@@ -2609,7 +2629,9 @@ fn script_tick() {
                         }
                     }
                     if error.kind == ask::ErrorKind::ModelNotReady {
-                        let _ = crate::apple_ai::refresh_status();
+                        std::thread::spawn(|| {
+                            let _ = crate::apple_ai::refresh_status();
+                        });
                     }
                     Some((format!("No answer: {}", error.message), false))
                 }
@@ -2685,7 +2707,12 @@ fn script_tick() {
                                     retried_overflow: true,
                                     repaired_compile: true,
                                 }));
-                                script_chat_settle(&format!("Compile error ({error}). Fixing once with Apple Intelligence…"), false);
+                                if !said.is_empty() && said != "The script is on the right." {
+                                    script_chat_settle(&said, true);
+                                    script_chat_push(false, &format!("Compile error ({error}). Fixing once with Apple Intelligence…"), false);
+                                } else {
+                                    script_chat_settle(&format!("Compile error ({error}). Fixing once with Apple Intelligence…"), false);
+                                }
                                 script_set_busy(true, true);
                                 return;
                             }

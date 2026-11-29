@@ -194,6 +194,22 @@ fn platform_gate() -> Option<Status> {
     None
 }
 
+/// Build a `Command` targeting the native `arm64` slice of `helper`.
+/// Under Rosetta (`x86_64` on Apple silicon), invoking a universal binary directly
+/// inherits Rosetta and runs its `x86_64` stub; `/usr/bin/arch -arm64` selects the
+/// native `arm64` slice where `FoundationModels` is available.
+fn helper_command(helper: &std::path::Path) -> Command {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if sysctl_i32(c"sysctl.proc_translated") == Some(1) {
+            let mut cmd = Command::new("/usr/bin/arch");
+            cmd.arg("-arm64").arg(helper);
+            return cmd;
+        }
+    }
+    Command::new(helper)
+}
+
 fn probe_availability() -> Status {
     if let Some(blocked) = platform_gate() {
         return blocked;
@@ -201,7 +217,7 @@ fn probe_availability() -> Status {
     let Some(helper) = helper_path() else {
         return unavailable("helperMissing", reason_message("helperMissing"));
     };
-    let mut child = match Command::new(&helper)
+    let mut child = match helper_command(&helper)
         .arg("availability")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -215,7 +231,7 @@ fn probe_availability() -> Status {
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() > Duration::from_secs(3) => {
+            Ok(None) if started.elapsed() > Duration::from_millis(1500) => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return unavailable("timeout", "Apple Intelligence did not respond in time");
@@ -291,7 +307,7 @@ pub fn start_generate(instructions: &str, prompt: &str) -> Result<Request, AskEr
     let scratch = std::env::temp_dir().join("rusty-spotlight-ask");
     let _ = std::fs::create_dir_all(&scratch);
 
-    let mut child = Command::new(&helper)
+    let mut child = helper_command(&helper)
         .arg("generate")
         .current_dir(&scratch)
         .stdin(Stdio::piped())

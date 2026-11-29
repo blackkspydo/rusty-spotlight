@@ -72,6 +72,9 @@ func runGenerate(_ req: GenerateRequest) async -> GenerateResponse {
         case .unsupportedLanguageOrLocale:
             return GenerateResponse(text: nil, error: "unsupportedLanguageOrLocale", message: err.localizedDescription)
         default:
+            if String(describing: err).contains("refusal") {
+                return GenerateResponse(text: nil, error: "guardrailViolation", message: err.localizedDescription)
+            }
             return GenerateResponse(text: nil, error: "generationError", message: err.localizedDescription)
         }
     } catch {

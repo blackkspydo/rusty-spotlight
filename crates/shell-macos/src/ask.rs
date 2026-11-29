@@ -11,6 +11,7 @@ use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -392,26 +393,69 @@ fn parse_codex_cache_json(text: &str) -> Vec<DiscoveredModel> {
         .collect()
 }
 
+static GROK_FETCHING: AtomicBool = AtomicBool::new(false);
+
 fn discover_grok_models() -> Vec<DiscoveredModel> {
-    let mut models = home_dir()
+    let models = home_dir()
         .and_then(|h| std::fs::read_to_string(h.join(".grok/models_cache.json")).ok())
         .map(|text| parse_grok_cache_json(&text))
         .unwrap_or_default();
 
-    // Fallback: if ~/.grok/models_cache.json doesn't exist yet, ask `grok models` directly.
-    if models.is_empty() && command_installed(&["grok".to_string()]) {
-        if let Ok(output) = Command::new("grok")
-            .arg("models")
-            .env("PATH", augmented_path())
-            .env("NO_COLOR", "1")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        {
-            if output.status.success() {
-                models = parse_grok_cli_output(&String::from_utf8_lossy(&output.stdout));
+    // If ~/.grok/models_cache.json doesn't exist yet and grok is installed,
+    // populate MODEL_CACHE off the main thread with a bounded timeout so the UI
+    // never blocks on a subprocess.
+    if models.is_empty()
+        && command_installed(&["grok".to_string()])
+        && !GROK_FETCHING.swap(true, Ordering::AcqRel)
+    {
+        std::thread::spawn(|| {
+            let mut fetched = Vec::new();
+            if let Ok(mut child) = Command::new("grok")
+                .arg("models")
+                .env("PATH", augmented_path())
+                .env("NO_COLOR", "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                let started = Instant::now();
+                let mut finished = false;
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            finished = status.success();
+                            break;
+                        }
+                        Ok(None) if started.elapsed() > Duration::from_secs(4) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
+                        Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                        Err(_) => break,
+                    }
+                }
+                if finished {
+                    if let Some(mut stdout) = child.stdout.take() {
+                        let mut out = String::new();
+                        if stdout.read_to_string(&mut out).is_ok() {
+                            fetched = parse_grok_cli_output(&out);
+                        }
+                    }
+                }
             }
-        }
+            if !fetched.is_empty() {
+                let mut full = vec![default_entry_with_efforts(&fetched)];
+                full.extend(fetched);
+                if let Ok(mut guard) = MODEL_CACHE.lock() {
+                    guard
+                        .get_or_insert_with(std::collections::HashMap::new)
+                        .insert("grok".to_string(), full);
+                }
+            }
+            GROK_FETCHING.store(false, Ordering::Release);
+        });
     }
 
     let mut out = vec![default_entry_with_efforts(&models)];
@@ -623,24 +667,33 @@ pub fn command_installed(command: &[String]) -> bool {
     std::env::split_paths(&path_var).any(|dir| is_executable_file(&dir.join(program)))
 }
 
+/// Case-insensitive lookup in `[ask.tools]`, returning the canonical configured key and command.
+fn find_tool<'a>(ask: &'a config::Ask, provider: &str) -> Option<(&'a str, &'a Vec<String>)> {
+    ask.tools
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(provider.trim()))
+        .map(|(k, v)| (k.as_str(), v))
+}
+
 pub fn is_provider_installed(ask: &config::Ask, provider: &str, apple: &apple_ai::Status) -> bool {
-    if provider == apple_ai::PROVIDER_ID {
+    if provider.eq_ignore_ascii_case(apple_ai::PROVIDER_ID) {
         return apple.is_available();
     }
-    ask.tools.get(provider).is_some_and(|cmd| command_installed(cmd))
+    find_tool(ask, provider).is_some_and(|(_, cmd)| command_installed(cmd))
 }
 
 /// All known provider IDs in canonical base order (built-in CLIs, custom tools, Apple Intelligence).
 pub fn all_provider_ids(ask: &config::Ask) -> Vec<String> {
     let mut ids = Vec::new();
     for &b in BUILTIN_CLI_ORDER {
-        if ask.tools.contains_key(b) {
-            ids.push(b.to_string());
+        if let Some((canonical, _)) = find_tool(ask, b) {
+            ids.push(canonical.to_string());
         }
     }
     for k in ask.tools.keys() {
-        let low = k.to_lowercase();
-        if low != apple_ai::PROVIDER_ID && !ids.iter().any(|x| x == &low) {
+        if !k.eq_ignore_ascii_case(apple_ai::PROVIDER_ID)
+            && !ids.iter().any(|x| x.eq_ignore_ascii_case(k))
+        {
             ids.push(k.clone());
         }
     }
@@ -654,20 +707,20 @@ pub fn all_provider_ids(ask: &config::Ask) -> Vec<String> {
 /// Apple Intelligence (if available).
 pub fn effective_priority_with(ask: &config::Ask, available: impl Fn(&str) -> bool) -> Vec<String> {
     let known = all_provider_ids(ask);
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
     for entry in &ask.priority {
-        let id = entry.trim().to_lowercase();
-        if !id.is_empty()
-            && known.iter().any(|k| k.eq_ignore_ascii_case(&id))
-            && !out.iter().any(|x: &String| x == &id)
-            && available(&id)
-        {
-            out.push(id);
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(canonical) = known.iter().find(|k| k.eq_ignore_ascii_case(trimmed)) {
+            if !out.iter().any(|x| x.eq_ignore_ascii_case(canonical)) && available(canonical) {
+                out.push(canonical.clone());
+            }
         }
     }
     for id in known {
-        let low = id.to_lowercase();
-        if !out.iter().any(|x| x == &low) && available(&id) {
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(&id)) && available(&id) {
             out.push(id);
         }
     }
@@ -772,7 +825,7 @@ pub fn resolve_with(
 
     // Helper to build a Resolved for a specific available provider.
     let build = |provider: &str, model: &str, effort: &str, fallback_note: Option<String>| -> Result<Resolved, String> {
-        if provider == apple_ai::PROVIDER_ID {
+        if provider.eq_ignore_ascii_case(apple_ai::PROVIDER_ID) {
             if !apple.is_available() {
                 return Err(apple.summary());
             }
@@ -784,18 +837,27 @@ pub fn resolve_with(
                 fallback_note,
             });
         }
-        let base_cmd = ask
-            .tools
-            .get(provider)
+        let (canonical, base_cmd) = find_tool(ask, provider)
             .ok_or_else(|| format!("{} is not configured under [ask.tools]", provider_display_name(provider)))?;
-        if !available(provider) {
-            return Err(format!("{} is not installed", provider_display_name(provider)));
+        if !available(canonical) {
+            return Err(format!("{} is not installed", provider_display_name(canonical)));
         }
-        let cmd = apply_cli_flags(provider, base_cmd, model, effort, scripts_mode);
+        // Drop effort if the explicitly selected model is known in the agent's catalog
+        // to have no effort support (e.g. Claude Haiku 4.5).
+        let effective_effort = if !effort.trim().is_empty() && !model.trim().is_empty() {
+            let catalog = models_for(canonical);
+            match catalog.iter().find(|m| m.id.eq_ignore_ascii_case(model.trim())) {
+                Some(m) if m.efforts.is_empty() => "",
+                _ => effort.trim(),
+            }
+        } else {
+            effort.trim()
+        };
+        let cmd = apply_cli_flags(canonical, base_cmd, model, effective_effort, scripts_mode);
         Ok(Resolved {
-            provider: provider.to_string(),
+            provider: canonical.to_string(),
             model: model.trim().to_string(),
-            effort: effort.trim().to_string(),
+            effort: effective_effort.to_string(),
             backend: Backend::Cli(cmd),
             fallback_note,
         })
@@ -803,11 +865,10 @@ pub fn resolve_with(
 
     // 1. Explicit invocation (`?apple`, `?codex`, Command-K `AskWith`).
     if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto")) {
-        let id = raw.to_lowercase();
-        let inherit_ask = scope == Scope::Ask && ask.default.trim().eq_ignore_ascii_case(&id);
+        let inherit_ask = scope == Scope::Ask && ask.default.trim().eq_ignore_ascii_case(raw);
         let model = if inherit_ask { ask.model.as_str() } else { "" };
         let effort = if inherit_ask { ask.effort.as_str() } else { "" };
-        return build(&id, model, effort, None);
+        return build(raw, model, effort, None);
     }
 
     // 2. Scope-specific desired selection (Scripts override if set, else Ask default).
@@ -816,10 +877,9 @@ pub fn resolve_with(
     } else {
         (ask.default.trim(), ask.model.as_str(), ask.effort.as_str())
     };
-    let wanted = wanted_raw.to_lowercase();
 
     // 3. Auto mode (`""` or `"auto"`): pick the first available provider in effective priority.
-    if wanted.is_empty() || wanted == "auto" {
+    if wanted_raw.is_empty() || wanted_raw.eq_ignore_ascii_case("auto") {
         let order = effective_priority_with(ask, &available);
         let Some(first) = order.first() else {
             return Err(no_provider_error(apple));
@@ -828,17 +888,19 @@ pub fn resolve_with(
     }
 
     // 4. Pinned Apple Intelligence: NEVER silently escalate to a cloud CLI.
-    if wanted == apple_ai::PROVIDER_ID {
+    if wanted_raw.eq_ignore_ascii_case(apple_ai::PROVIDER_ID) {
         return build(apple_ai::PROVIDER_ID, "", "", None);
     }
 
     // 5. Saved default CLI: use it if installed; otherwise fall back down effective priority.
-    if ask.tools.contains_key(&wanted) && available(&wanted) {
-        return build(&wanted, wanted_model, wanted_effort, None);
+    if let Some((canonical, _)) = find_tool(ask, wanted_raw) {
+        if available(canonical) {
+            return build(canonical, wanted_model, wanted_effort, None);
+        }
     }
     let order = effective_priority_with(ask, &available);
-    if let Some(fallback) = order.into_iter().find(|p| p != &wanted) {
-        let note = format!("{} not found", provider_display_name(&wanted));
+    if let Some(fallback) = order.into_iter().find(|p| !p.eq_ignore_ascii_case(wanted_raw)) {
+        let note = format!("{} not found", provider_display_name(wanted_raw));
         return build(&fallback, "", "", Some(note));
     }
     Err(no_provider_error(apple))
@@ -908,8 +970,10 @@ pub fn apply_cli_flags(
                         || a.starts_with("--effort=")
                 }
                 "codex" => {
-                    (a == "-c" || a == "--config")
-                        && cmd.get(i + 1).is_some_and(|v| v.starts_with("model_reasoning_effort="))
+                    a.starts_with("--config=model_reasoning_effort=")
+                        || a.starts_with("-c=model_reasoning_effort=")
+                        || ((a == "-c" || a == "--config")
+                            && cmd.get(i + 1).is_some_and(|v| v.starts_with("model_reasoning_effort=")))
                 }
                 _ => false,
             };
@@ -963,12 +1027,23 @@ pub fn apply_cli_flags(
     }
 
     if !extra.is_empty() {
-        // Insert before positional `{question}` (unless preceded by `-p` which expects `{question}` as its value).
+        // Respect `--` end-of-options separator and value-taking flags before `{question}`.
         let q_pos = out.iter().position(|a| a.contains("{question}"));
-        let insert_at = match q_pos {
-            Some(pos) if pos >= 1 && out[pos - 1] == "-p" => pos + 1,
-            Some(pos) => pos,
-            None => out.len(),
+        let dd_pos = out.iter().position(|a| a == "--");
+        let insert_at = match (dd_pos, q_pos) {
+            (Some(dd), Some(pos)) if dd < pos => dd,
+            (Some(dd), None) => dd,
+            (_, Some(pos))
+                if pos >= 1
+                    && matches!(
+                        out[pos - 1].as_str(),
+                        "-p" | "--prompt" | "-m" | "--model" | "--effort" | "--reasoning-effort" | "-c" | "--config"
+                    ) =>
+            {
+                pos + 1
+            }
+            (_, Some(pos)) => pos,
+            (_, None) => out.len(),
         };
         out.splice(insert_at..insert_at, extra);
     }
@@ -1226,6 +1301,53 @@ mod tests {
         let legacy = apply_cli_flags("claude", &ask.tools["claude"], "claude-fable-5-2", "extra", false);
         assert!(legacy.windows(2).any(|w| w == ["--model", "claude-fable-5-2"]));
         assert!(legacy.windows(2).any(|w| w == ["--effort", "xhigh"]));
+
+        // End-of-options `--`, `--prompt {question}`, and `--config=model_reasoning_effort=...`.
+        let codex_dd = apply_cli_flags(
+            "codex",
+            &[
+                "codex".into(),
+                "exec".into(),
+                "--config=model_reasoning_effort=low".into(),
+                "--".into(),
+                "{question}".into(),
+            ],
+            "gpt-6.2-astra",
+            "high",
+            false,
+        );
+        let dd_idx = codex_dd.iter().position(|a| a == "--").unwrap();
+        let m_idx = codex_dd.iter().position(|a| a == "-m").unwrap();
+        assert!(m_idx < dd_idx, "injected flags must appear before `--`");
+        assert!(!codex_dd.iter().any(|a| a.contains("=low")));
+
+        let grok_long = apply_cli_flags(
+            "grok",
+            &["grok".into(), "--prompt".into(), "{question}".into()],
+            "grok-4.7",
+            "high",
+            false,
+        );
+        assert_eq!(grok_long[1], "--prompt");
+        assert_eq!(grok_long[2], "{question}");
+        assert!(grok_long.windows(2).any(|w| w == ["-m", "grok-4.7"]));
+    }
+
+    #[test]
+    fn mixed_case_custom_tool_resolves_and_prioritizes_cleanly() {
+        let mut ask = config::Ask::default();
+        ask.tools.insert("Ollama".into(), vec!["ollama".into(), "run".into(), "llama3".into(), "{question}".into()]);
+        ask.default = "Ollama".into();
+        ask.priority = vec!["ollama".into(), "apple".into()];
+
+        let order = effective_priority_with(&ask, |id| id.eq_ignore_ascii_case("ollama") || id == "apple");
+        assert_eq!(order, ["Ollama", "apple"]);
+
+        let r = resolve_with(&ask, Scope::Ask, None, &apple_ok(), |id| id.eq_ignore_ascii_case("ollama")).unwrap();
+        assert_eq!(r.provider, "Ollama");
+
+        let explicit = resolve_with(&ask, Scope::Ask, Some("ollama"), &apple_ok(), |id| id.eq_ignore_ascii_case("ollama")).unwrap();
+        assert_eq!(explicit.provider, "Ollama");
     }
 
     #[test]

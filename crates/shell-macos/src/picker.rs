@@ -11,6 +11,7 @@
 
 use std::cell::RefCell;
 use std::ptr::NonNull;
+use std::rc::Rc;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
@@ -99,6 +100,7 @@ struct PickerState {
     /// Views we rebuild on state change.
     popover: Retained<NSPopover>,
     root: Retained<NSView>,
+    rail_scroll: Retained<NSScrollView>,
     rail_view: Retained<NSView>,
     models_scroll: Retained<NSScrollView>,
     models_doc: Retained<NSView>,
@@ -107,8 +109,8 @@ struct PickerState {
     effort_view: Retained<NSView>,
     /// Local key monitor active while popover is shown.
     key_monitor: Option<Retained<AnyObject>>,
-    /// Callback fired when the user commits a change.
-    on_select: Box<dyn Fn(Selection)>,
+    /// Callback fired when the user commits a change (invoked outside `STATE` borrow).
+    on_select: Rc<dyn Fn(Selection)>,
 }
 
 thread_local! {
@@ -126,8 +128,22 @@ define_class!(
 
     unsafe impl NSPopoverDelegate for PickerTarget {
         #[unsafe(method(popoverDidClose:))]
-        fn popover_did_close(&self, _notification: &NSNotification) {
-            cleanup();
+        fn popover_did_close(&self, notification: &NSNotification) {
+            let matches_current = notification
+                .object()
+                .is_some_and(|obj| {
+                    STATE.with_borrow(|slot| {
+                        slot.as_ref().is_some_and(|st| {
+                            std::ptr::eq(
+                                Retained::as_ptr(&obj) as *const (),
+                                Retained::as_ptr(&st.popover) as *const (),
+                            )
+                        })
+                    })
+                });
+            if matches_current {
+                cleanup();
+            }
         }
     }
 
@@ -173,10 +189,11 @@ fn target(mtm: MainThreadMarker) -> Retained<PickerTarget> {
 /// Close any currently visible picker popover and remove its key monitor.
 pub fn close() {
     let pop = STATE.with_borrow(|s| s.as_ref().map(|st| st.popover.clone()));
+    cleanup();
     if let Some(pop) = pop {
+        pop.setDelegate(None);
         unsafe { pop.performClose(None) };
     }
-    cleanup();
 }
 
 fn cleanup() {
@@ -202,6 +219,9 @@ pub fn show(
         close();
         return;
     }
+    if anchor.window().is_none() {
+        return;
+    }
 
     // Refresh Apple Intelligence availability and agent model catalogs whenever the picker opens.
     let apple = apple_ai::refresh_status();
@@ -209,11 +229,14 @@ pub fn show(
     let mut rail_providers = vec![String::new()]; // "" = Auto (Ask) or Same as Ask (Scripts)
     rail_providers.extend(ask::picker_provider_order(&ask_cfg, &apple));
 
-    let browsing_provider = if rail_providers.iter().any(|p| p.eq_ignore_ascii_case(&current.provider)) {
-        current.provider.to_lowercase()
-    } else {
-        String::new()
-    };
+    let browsing_provider = rail_providers
+        .iter()
+        .find(|p| {
+            p.eq_ignore_ascii_case(&current.provider)
+                && (p.is_empty() || ask::is_provider_installed(&ask_cfg, p, &apple))
+        })
+        .cloned()
+        .unwrap_or_default();
 
     let tgt = target(mtm);
     let tgt_obj: &AnyObject = &tgt;
@@ -230,17 +253,25 @@ pub fn show(
         NSRect::new(NSPoint::ZERO, NSSize::new(initial_w, POPOVER_H)),
     );
 
-    // Left rail + vertical divider
+    // Left rail (scrollable when >7 providers) + vertical divider
     let rail_bg = rounded_box(0.0, mtm);
     rail_bg.setFillColor(&NSColor::labelColor().colorWithAlphaComponent(0.035));
     rail_bg.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(RAIL_W, POPOVER_H)));
     root.addSubview(&rail_bg);
 
+    let rail_scroll = NSScrollView::initWithFrame(
+        NSScrollView::alloc(mtm),
+        NSRect::new(NSPoint::ZERO, NSSize::new(RAIL_W, POPOVER_H)),
+    );
+    rail_scroll.setDrawsBackground(false);
+    rail_scroll.setBorderType(NSBorderType::NoBorder);
+    rail_scroll.setHasVerticalScroller(false);
     let rail_view = NSView::initWithFrame(
         NSView::alloc(mtm),
         NSRect::new(NSPoint::ZERO, NSSize::new(RAIL_W, POPOVER_H)),
     );
-    root.addSubview(&rail_view);
+    rail_scroll.setDocumentView(Some(&rail_view));
+    root.addSubview(&rail_scroll);
 
     let rail_sep = NSBox::new(mtm);
     rail_sep.setBoxType(NSBoxType::Separator);
@@ -292,17 +323,6 @@ pub fn show(
     popover.setContentSize(NSSize::new(initial_w, POPOVER_H));
     popover.setDelegate(Some(ProtocolObject::from_ref(&*tgt)));
 
-    // Local key monitor for ⌘1–⌘9, Up/Down, Return, Escape while popover is open.
-    let block = block2::RcBlock::new(|event: NonNull<NSEvent>| -> *mut NSEvent {
-        let ev = unsafe { event.as_ref() };
-        if handle_key(ev) {
-            std::ptr::null_mut()
-        } else {
-            event.as_ptr()
-        }
-    });
-    let key_monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block) };
-
     STATE.set(Some(PickerState {
         scope,
         ask_cfg,
@@ -316,24 +336,62 @@ pub fn show(
         highlighted: 0,
         popover: popover.clone(),
         root,
+        rail_scroll,
         rail_view,
         models_scroll,
         models_doc,
         search: search.clone(),
         effort_sep,
         effort_view,
-        key_monitor,
-        on_select: Box::new(on_select),
+        key_monitor: None,
+        on_select: Rc::new(on_select),
     }));
 
-    rebuild_all(mtm);
+    rebuild_all(mtm, true);
     popover.showRelativeToRect_ofView_preferredEdge(anchor.bounds(), anchor, edge);
+    if !popover.isShown() {
+        close();
+        return;
+    }
+
+    // Install local key monitor only after the popover is actually shown, and scope
+    // it strictly to events targeting the popover's own window.
+    let block = block2::RcBlock::new(|event: NonNull<NSEvent>| -> *mut NSEvent {
+        let ev = unsafe { event.as_ref() };
+        if handle_key(ev) {
+            std::ptr::null_mut()
+        } else {
+            event.as_ptr()
+        }
+    });
+    let key_monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block) };
+    STATE.with_borrow_mut(|slot| {
+        if let Some(st) = slot.as_mut() {
+            st.key_monitor = key_monitor;
+        }
+    });
+
     if let Some(win) = search.window() {
         win.makeFirstResponder(Some(&search));
     }
 }
 
 fn handle_key(event: &NSEvent) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else { return false };
+    // Only intercept key events directed at the picker popover's own window so
+    // summoning the non-activating launcher panel or using another window is never hijacked.
+    let in_popover = STATE.with_borrow(|slot| {
+        let Some(st) = slot.as_ref() else { return false };
+        let Some(pop_win) = st.search.window() else { return false };
+        let Some(ev_win) = event.window(mtm) else { return false };
+        std::ptr::eq(
+            Retained::as_ptr(&pop_win) as *const (),
+            Retained::as_ptr(&ev_win) as *const (),
+        )
+    });
+    if !in_popover {
+        return false;
+    }
     let flags = event.modifierFlags() & NSEventModifierFlags::DeviceIndependentFlagsMask;
     let keycode = event.keyCode();
     // Escape
@@ -355,7 +413,7 @@ fn handle_key(event: &NSEvent) -> bool {
         });
         if moved {
             if let Some(mtm) = MainThreadMarker::new() {
-                rebuild_models(mtm);
+                rebuild_models(mtm, false);
                 rebuild_effort(mtm);
                 rebuild_layout();
             }
@@ -400,7 +458,7 @@ fn on_search_changed() {
     });
     if changed {
         if let Some(mtm) = MainThreadMarker::new() {
-            rebuild_models(mtm);
+            rebuild_models(mtm, false);
             rebuild_effort(mtm);
             rebuild_layout();
         }
@@ -422,7 +480,7 @@ fn on_rail_clicked(index: usize) {
     });
     if available {
         if let Some(mtm) = MainThreadMarker::new() {
-            rebuild_all(mtm);
+            rebuild_all(mtm, true);
         }
     }
 }
@@ -438,62 +496,72 @@ fn on_model_clicked(index: usize, close_after: bool) {
                 effort: String::new(),
             }
         } else {
-            let keep_effort = ask::supports_effort(&st.browsing_provider)
-                && st.selected.provider.eq_ignore_ascii_case(&st.browsing_provider);
+            let same_provider = st.selected.provider.eq_ignore_ascii_case(&st.browsing_provider);
+            let supported = ask::effort_options_for(&st.browsing_provider, &entry.id);
+            let effort_valid = same_provider
+                && !st.selected.effort.is_empty()
+                && supported.iter().any(|e| {
+                    e.id.eq_ignore_ascii_case(&st.selected.effort)
+                        || (st.selected.effort.eq_ignore_ascii_case("extra") && e.id.eq_ignore_ascii_case("xhigh"))
+                });
             Selection {
                 provider: st.browsing_provider.clone(),
                 model: entry.id,
-                effort: if keep_effort { st.selected.effort.clone() } else { String::new() },
+                effort: if effort_valid { st.selected.effort.clone() } else { String::new() },
             }
         };
         st.selected = next.clone();
-        (st.on_select)(next.clone());
-        Some(next)
+        Some((st.on_select.clone(), next))
     });
-    if committed.is_some() {
+    if let Some((cb, next)) = committed {
+        // Invoke callback outside the STATE borrow so re-entrant closes cannot panic.
+        cb(next);
         if close_after {
             close();
         } else if let Some(mtm) = MainThreadMarker::new() {
-            rebuild_all(mtm);
+            rebuild_all(mtm, false);
         }
     }
 }
 
 fn on_effort_clicked(index: usize) {
-    let updated = STATE.with_borrow_mut(|slot| {
-        let Some(st) = slot.as_mut() else { return false };
-        let Some(eff) = st.visible_efforts.get(index).cloned() else { return false };
+    let committed = STATE.with_borrow_mut(|slot| {
+        let Some(st) = slot.as_mut() else { return None };
+        let eff = st.visible_efforts.get(index)?.clone();
         if !ask::supports_effort(&st.browsing_provider) {
-            return false;
+            return None;
         }
-        let model = if st.selected.provider.eq_ignore_ascii_case(&st.browsing_provider) {
-            st.selected.model.clone()
-        } else {
-            st.visible_models
-                .get(st.highlighted)
-                .filter(|m| !m.is_special_inherit)
-                .map(|m| m.id.clone())
-                .unwrap_or_default()
-        };
+        let model = st
+            .visible_models
+            .get(st.highlighted)
+            .filter(|m| !m.is_special_inherit)
+            .map(|m| m.id.clone())
+            .or_else(|| {
+                st.selected
+                    .provider
+                    .eq_ignore_ascii_case(&st.browsing_provider)
+                    .then(|| st.selected.model.clone())
+            })
+            .unwrap_or_default();
         let next = Selection {
             provider: st.browsing_provider.clone(),
             model,
             effort: eff.id,
         };
         st.selected = next.clone();
-        (st.on_select)(next);
-        true
+        Some((st.on_select.clone(), next))
     });
-    if updated {
+    if let Some((cb, next)) = committed {
+        cb(next);
         if let Some(mtm) = MainThreadMarker::new() {
-            rebuild_all(mtm);
+            rebuild_all(mtm, false);
         }
     }
 }
 
-fn rebuild_all(mtm: MainThreadMarker) {
+fn rebuild_all(mtm: MainThreadMarker, sync_highlight_to_selected: bool) {
     rebuild_rail(mtm);
-    rebuild_models(mtm);
+    rebuild_models(mtm, sync_highlight_to_selected);
     rebuild_effort(mtm);
     rebuild_layout();
 }
@@ -522,13 +590,17 @@ fn rebuild_rail(mtm: MainThreadMarker) {
         for sub in st.rail_view.subviews().iter() {
             sub.removeFromSuperview();
         }
+        let rail_h = (10.0 + st.rail_providers.len() as f64 * 40.0 + 6.0).max(POPOVER_H);
+        st.rail_view.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(RAIL_W, rail_h)));
         let mut y = 10.0;
+        let mut active_rect = NSRect::ZERO;
         for (i, id) in st.rail_providers.iter().enumerate() {
             let active = st.browsing_provider.eq_ignore_ascii_case(id);
             let available = id.is_empty() || ask::is_provider_installed(&st.ask_cfg, id, &st.apple);
 
-            let btn_frame = NSRect::new(NSPoint::new(7.0, POPOVER_H - y - 34.0), NSSize::new(34.0, 34.0));
+            let btn_frame = NSRect::new(NSPoint::new(7.0, rail_h - y - 34.0), NSSize::new(34.0, 34.0));
             if active {
+                active_rect = btn_frame;
                 let bg = rounded_box(8.0, mtm);
                 bg.setFillColor(&NSColor::labelColor().colorWithAlphaComponent(0.11));
                 bg.setFrame(btn_frame);
@@ -536,7 +608,7 @@ fn rebuild_rail(mtm: MainThreadMarker) {
 
                 let bar = rounded_box(1.5, mtm);
                 bar.setFillColor(&NSColor::controlAccentColor());
-                bar.setFrame(NSRect::new(NSPoint::new(RAIL_W - 3.0, POPOVER_H - y - 28.0), NSSize::new(3.0, 22.0)));
+                bar.setFrame(NSRect::new(NSPoint::new(RAIL_W - 3.0, rail_h - y - 28.0), NSSize::new(3.0, 22.0)));
                 st.rail_view.addSubview(&bar);
             }
 
@@ -601,10 +673,16 @@ fn rebuild_rail(mtm: MainThreadMarker) {
             st.rail_view.addSubview(&btn);
             y += 40.0;
         }
+        if active_rect.size.height > 0.0 {
+            st.rail_view.scrollRectToVisible(active_rect);
+        } else {
+            let _ = &st.rail_scroll;
+            st.rail_view.scrollPoint(NSPoint::new(0.0, rail_h));
+        }
     });
 }
 
-fn rebuild_models(mtm: MainThreadMarker) {
+fn rebuild_models(mtm: MainThreadMarker, sync_highlight_to_selected: bool) {
     let tgt = target(mtm);
     let tgt_obj: &AnyObject = &tgt;
     STATE.with_borrow_mut(|slot| {
@@ -669,6 +747,14 @@ fn rebuild_models(mtm: MainThreadMarker) {
             }
         }
 
+        if sync_highlight_to_selected && st.selected.provider.eq_ignore_ascii_case(&st.browsing_provider) {
+            if let Some(pos) = entries
+                .iter()
+                .position(|m| !m.is_special_inherit && m.id.eq_ignore_ascii_case(&st.selected.model))
+            {
+                st.highlighted = pos;
+            }
+        }
         if st.highlighted >= entries.len() {
             st.highlighted = entries.len().saturating_sub(1);
         }
@@ -677,7 +763,8 @@ fn rebuild_models(mtm: MainThreadMarker) {
         for sub in st.models_doc.subviews().iter() {
             sub.removeFromSuperview();
         }
-        let width = st.models_scroll.contentSize().width.max(MODELS_W - 14.0);
+        let content_w = st.models_scroll.contentSize().width;
+        let width = if content_w > 1.0 { content_w } else { MODELS_W - 14.0 };
         let total_h = (st.visible_models.len() as f64 * (ROW_H + 3.0) + 6.0)
             .max(st.models_scroll.contentSize().height);
         st.models_doc.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(width, total_h)));
@@ -768,19 +855,21 @@ fn rebuild_effort(mtm: MainThreadMarker) {
         for sub in st.effort_view.subviews().iter() {
             sub.removeFromSuperview();
         }
-        // Inspect the active model for this provider (or the highlighted model if browsing another).
-        let (active_model_id, active_model_label) = if st.selected.provider.eq_ignore_ascii_case(&st.browsing_provider) {
-            let lbl = if st.selected.model.is_empty() {
-                "Default".to_string()
+        // Inspect the highlighted model (which initializes to the active model when opening
+        // on the selected provider) so Up/Down arrowing previews each model's real thinking levels.
+        let (active_model_id, active_model_label) =
+            if let Some(entry) = st.visible_models.get(st.highlighted).filter(|m| !m.is_special_inherit) {
+                (entry.id.clone(), entry.label.clone())
+            } else if st.selected.provider.eq_ignore_ascii_case(&st.browsing_provider) {
+                let lbl = if st.selected.model.is_empty() {
+                    "Default".to_string()
+                } else {
+                    ask::model_display_label(&st.browsing_provider, &st.selected.model)
+                };
+                (st.selected.model.clone(), lbl)
             } else {
-                ask::model_display_label(&st.browsing_provider, &st.selected.model)
+                (String::new(), String::new())
             };
-            (st.selected.model.clone(), lbl)
-        } else if let Some(entry) = st.visible_models.get(st.highlighted).filter(|m| !m.is_special_inherit) {
-            (entry.id.clone(), entry.label.clone())
-        } else {
-            (String::new(), String::new())
-        };
 
         st.visible_efforts = ask::effort_options_for(&st.browsing_provider, &active_model_id);
         if st.visible_efforts.is_empty() {

@@ -632,7 +632,7 @@ pub fn ask_query_explicit<'a>(config: &'a Config, query: &'a str) -> Option<(Opt
         let question = tail.trim();
         return (!question.is_empty()).then_some((Some(crate::apple_ai::PROVIDER_ID), question));
     }
-    match config.ask.tools.get_key_value(&lowered) {
+    match config.ask.tools.iter().find(|(name, _)| name.eq_ignore_ascii_case(&lowered)) {
         Some((name, _)) => {
             let question = tail.trim();
             (!question.is_empty()).then_some((Some(name.as_str()), question))
