@@ -263,9 +263,15 @@ impl Plugin for Ask {
     }
 
     fn claim(&mut self, q: &Query) -> Option<Answer> {
-        let (tool, question) = config::ask_query(&self.config, q.text)?;
+        let (explicit, question) = config::ask_query_explicit(&self.config, q.text)?;
+        let tool = explicit.unwrap_or("");
+        let id = match explicit {
+            Some(name) => format!("ask:{name}"),
+            None if !self.config.ask.default.is_empty() => format!("ask:{}", self.config.ask.default),
+            None => "ask:auto".to_string(),
+        };
         Some(Answer {
-            id: format!("ask:{tool}"),
+            id,
             title: String::new(),
             subtitle: None,
             effect: Effect::Ask { tool: tool.to_string(), question: question.to_string() },
@@ -503,8 +509,9 @@ mod tests {
         let mut r = Registry::default();
         r.configure(&config(NO_CURRENCY));
         for (query, row) in [
-            ("? why is the sky blue", Some("ask:claude")),
+            ("? why is the sky blue", Some("ask:auto")),
             ("?grok why", Some("ask:grok")),
+            ("?apple why", Some("ask:apple")),
             ("gh rust-lang/rust", Some("link:gh")),
             ("12*7", Some("calc")),
             ("15% of 2400", Some("calc")),

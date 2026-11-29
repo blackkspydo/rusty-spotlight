@@ -81,12 +81,33 @@ impl Config {
     }
 }
 
-/// Assistant command-line tools for `? question` (FR-34).
+/// Optional provider/model/effort override for Scripts chat (`[ask.scripts]`).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AskScripts {
+    /// Empty = inherit Ask.
+    pub provider: String,
+    pub model: String,
+    pub effort: String,
+}
+
+/// Assistant configuration for `? question` (FR-34) and Scripts chat.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
 pub struct Ask {
-    /// Used for a bare `? question`. `?name question` picks another.
+    /// Used for a bare `? question`. `""` = Auto (follow `priority`), or an
+    /// explicit provider ID (`"claude"`, `"codex"`, `"grok"`, `"apple"`, or a
+    /// custom key in `tools`). `?name question` picks another.
     pub default: String,
+    /// Optional model override for the default provider (empty = CLI default).
+    pub model: String,
+    /// Optional thinking level: `"low" | "medium" | "high" | "extra"` (empty = default).
+    pub effort: String,
+    /// Ordered fallback priority among installed/available providers.
+    /// Empty = built-in order: claude -> codex -> grok -> custom tools -> apple.
+    pub priority: Vec<String>,
+    /// Optional override for the Scripts chat editor (`[ask.scripts]`).
+    pub scripts: AskScripts,
     /// name = [program, args…]; `{question}` marks where the question goes.
     pub tools: BTreeMap<String, Vec<String>>,
 }
@@ -101,7 +122,14 @@ impl Default for Ask {
             tool(&["codex", "exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only", "{question}"]),
         );
         tools.insert("grok".into(), tool(&["grok", "-p", "{question}", "--no-subagents"]));
-        Self { default: "claude".into(), tools }
+        Self {
+            default: String::new(),
+            model: String::new(),
+            effort: String::new(),
+            priority: Vec::new(),
+            scripts: AskScripts::default(),
+            tools,
+        }
     }
 }
 
@@ -150,11 +178,13 @@ g = "https://www.google.com/search?q={query}"
 yt = "https://www.youtube.com/results?search_query={query}"
 gh = "https://github.com/{query}"
 
-# "? question" asks an assistant tool installed on this Mac and shows its answer.
-# "?codex question" or "?grok question" picks another one. The question is sent
-# to that tool's service; nothing it answers is ever run.
+# "? question" asks an assistant installed on this Mac (or on-device Apple
+# Intelligence on macOS 26+ when no CLI is installed) and shows its answer.
+# "?codex question", "?grok question" or "?apple question" picks another one.
+# Leave default empty ("") for Auto, which follows priority (claude, codex,
+# grok, custom tools, then Apple Intelligence). Nothing it answers is ever run.
 [ask]
-default = "claude"
+default = ""
 
 [ask.tools]
 claude = ["~/.local/bin/claude", "-p", "{question}", "--model", "haiku"]
@@ -287,6 +317,12 @@ pub fn quote(text: &str) -> String {
     toml::Value::String(text.to_string()).to_string()
 }
 
+/// A TOML array of strings: `["claude", "codex", "apple"]`.
+pub fn quote_list(items: &[String]) -> String {
+    let inner: Vec<String> = items.iter().map(|s| quote(s)).collect();
+    format!("[{}]", inner.join(", "))
+}
+
 /// A key as TOML writes it: bare when it can be, quoted otherwise.
 fn toml_key(key: &str) -> String {
     let bare = !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
@@ -380,6 +416,17 @@ pub fn set_table_value(table: &str, key: &str, value: &str) -> std::io::Result<(
     edit_file(|text| with_table_value(text, table, key, value))
 }
 
+/// Save several keys inside one table atomically, e.g. `default`, `model`, `effort` in `[ask]`.
+pub fn set_table_values(table: &str, pairs: &[(&str, String)]) -> std::io::Result<()> {
+    edit_file(|text| {
+        let mut out = text.to_string();
+        for (key, value) in pairs {
+            out = with_table_value(&out, table, key, value);
+        }
+        out
+    })
+}
+
 /// Whether the file changed since `since`.
 pub fn changed_since(since: Option<SystemTime>) -> bool {
     modified() != since
@@ -454,13 +501,22 @@ mod tests {
     #[test]
     fn ask_queries() {
         let c = Config::default();
-        assert_eq!(ask_query(&c, "? list big files"), Some(("claude", "list big files")));
+        assert_eq!(ask_query(&c, "? list big files"), Some(("", "list big files")));
         assert_eq!(ask_query(&c, "?grok list big files"), Some(("grok", "list big files")));
         assert_eq!(ask_query(&c, "?Codex why"), Some(("codex", "why")));
-        assert_eq!(ask_query(&c, "?how do I untar"), Some(("claude", "how do I untar")));
+        assert_eq!(ask_query(&c, "?apple summarize this"), Some(("apple", "summarize this")));
+        assert_eq!(ask_query(&c, "?Apple hello"), Some(("apple", "hello")));
+        assert_eq!(ask_query(&c, "?how do I untar"), Some(("", "how do I untar")));
         assert_eq!(ask_query(&c, "?"), None);
         assert_eq!(ask_query(&c, "?grok"), None);
+        assert_eq!(ask_query(&c, "?apple"), None);
         assert_eq!(ask_query(&c, "terminal"), None);
+
+        // Legacy explicit default keeps working identically.
+        let mut legacy = Config::default();
+        legacy.ask.default = "claude".into();
+        assert_eq!(ask_query(&legacy, "? list big files"), Some(("claude", "list big files")));
+        assert_eq!(ask_query(&legacy, "?how do I untar"), Some(("claude", "how do I untar")));
     }
 
     #[test]
@@ -468,8 +524,34 @@ mod tests {
         let c: Config = toml::from_str(TEMPLATE).unwrap();
         assert_eq!(c.default_currency, "INR");
         assert!(c.links.contains_key("gh"));
-        assert_eq!(c.ask.default, "claude");
+        assert_eq!(c.ask.default, "");
+        assert!(c.ask.priority.is_empty());
+        assert_eq!(c.ask.scripts, AskScripts::default());
         assert_eq!(c.ask.tools.len(), 3);
+    }
+
+    #[test]
+    fn ask_model_effort_priority_and_scripts_roundtrip() {
+        let mut text = with_table_value(TEMPLATE, "ask", "default", &quote("claude"));
+        text = with_table_value(&text, "ask", "model", &quote("sonnet"));
+        text = with_table_value(&text, "ask", "effort", &quote("high"));
+        text = with_table_value(&text, "ask", "priority", &quote_list(&["claude".into(), "codex".into(), "apple".into()]));
+        text = with_table_value(&text, "ask.scripts", "provider", &quote("apple"));
+        text = with_table_value(&text, "ask.scripts", "model", &quote(""));
+        text = with_table_value(&text, "ask.scripts", "effort", &quote(""));
+        let c: Config = toml::from_str(&text).unwrap();
+        assert_eq!(c.ask.default, "claude");
+        assert_eq!(c.ask.model, "sonnet");
+        assert_eq!(c.ask.effort, "high");
+        assert_eq!(c.ask.priority, ["claude", "codex", "apple"]);
+        assert_eq!(c.ask.scripts.provider, "apple");
+        assert_eq!(c.ask.tools.len(), 3, "[ask.tools] must stay untouched");
+
+        // Legacy TOML with only [ask] default = "claude" parses with empty defaults.
+        let legacy: Config = toml::from_str("[ask]\ndefault = \"claude\"\n").unwrap();
+        assert_eq!(legacy.ask.default, "claude");
+        assert!(legacy.ask.model.is_empty() && legacy.ask.effort.is_empty() && legacy.ask.priority.is_empty());
+        assert_eq!(legacy.ask.scripts, AskScripts::default());
     }
 
     #[test]
@@ -536,20 +618,35 @@ mod tests {
 
 }
 
-/// `? question` or `?name question` → (tool name, question).
-pub fn ask_query<'a>(config: &'a Config, query: &'a str) -> Option<(&'a str, &'a str)> {
+/// `? question` or `?name question` → `(explicit provider or None for default/auto, question)`.
+/// Recognizes `"apple"` alongside configured `[ask.tools]` keys.
+pub fn ask_query_explicit<'a>(config: &'a Config, query: &'a str) -> Option<(Option<&'a str>, &'a str)> {
     let rest = query.trim_start().strip_prefix('?')?;
     let (head, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
     if head.is_empty() {
         let question = tail.trim();
-        return (!question.is_empty()).then_some((config.ask.default.as_str(), question));
+        return (!question.is_empty()).then_some((None, question));
     }
-    match config.ask.tools.get_key_value(&head.to_lowercase()) {
+    let lowered = head.to_lowercase();
+    if lowered == crate::apple_ai::PROVIDER_ID {
+        let question = tail.trim();
+        return (!question.is_empty()).then_some((Some(crate::apple_ai::PROVIDER_ID), question));
+    }
+    match config.ask.tools.get_key_value(&lowered) {
         Some((name, _)) => {
             let question = tail.trim();
-            (!question.is_empty()).then_some((name.as_str(), question))
+            (!question.is_empty()).then_some((Some(name.as_str()), question))
         }
-        // `?how do I…` with no space after the mark: the default tool.
-        None => Some((config.ask.default.as_str(), rest.trim())),
+        // `?how do I…` with no space after the mark: the default/auto provider.
+        None => Some((None, rest.trim())),
     }
+}
+
+/// `? question` or `?name question` → (provider name, question).
+/// Recognizes `"apple"` alongside configured `[ask.tools]` keys.
+/// Returns `("", question)` when `config.ask.default` is empty (Auto).
+#[cfg(test)]
+pub fn ask_query<'a>(config: &'a Config, query: &'a str) -> Option<(&'a str, &'a str)> {
+    let (explicit, question) = ask_query_explicit(config, query)?;
+    Some((explicit.unwrap_or(config.ask.default.as_str()), question))
 }

@@ -47,19 +47,35 @@ rm -rf dist && mkdir -p dist
 lipo -create -output dist/rusty-spotlight \
   target/aarch64-apple-darwin/release/rusty-spotlight \
   target/x86_64-apple-darwin/release/rusty-spotlight
-scripts/bundle.sh "$APP" dist/rusty-spotlight "$ID"
-rm dist/rusty-spotlight
+
+# Universal on-device Apple Intelligence helper (weak-links FoundationModels on arm64;
+# clean unavailable stub on x86_64, preserving LSMinimumSystemVersion = 14.0).
+swiftc -O -parse-as-library -target arm64-apple-macos14.0 \
+  -Xlinker -weak_framework -Xlinker FoundationModels \
+  scripts/apple-ai.swift -o dist/rusty-spotlight-ai-arm64
+swiftc -O -parse-as-library -target x86_64-apple-macos14.0 \
+  scripts/apple-ai.swift -o dist/rusty-spotlight-ai-x86_64
+lipo -create -output dist/rusty-spotlight-ai \
+  dist/rusty-spotlight-ai-arm64 \
+  dist/rusty-spotlight-ai-x86_64
+rm dist/rusty-spotlight-ai-arm64 dist/rusty-spotlight-ai-x86_64
+
+scripts/bundle.sh "$APP" dist/rusty-spotlight "$ID" dist/rusty-spotlight-ai
+rm dist/rusty-spotlight dist/rusty-spotlight-ai
 
 if [ "$MODE" = "--dry-run" ]; then
+  # Sign inside-out: helper first (no entitlements), then the app bundle.
+  codesign --force --options runtime --sign - "$APP/Contents/MacOS/rusty-spotlight-ai"
   codesign --force --options runtime --entitlements packaging/entitlements.plist --sign - "$APP"
+  codesign --verify --strict --verbose=2 "$APP"
   ditto -c -k --keepParent "$APP" "$ZIP"
-  echo "Dry run: $APP (signed for this Mac only, hardened runtime + AppleEvents entitlement), $ZIP"
+  echo "Dry run: $APP (signed for this Mac only, hardened runtime + AppleEvents entitlement + Apple AI helper), $ZIP"
   exit 0
 fi
 
-# The hardened runtime and a secure timestamp are what notarization asks for.
-# The entitlement lets saved scripts (the Scripts plugin) control other apps;
-# macOS still asks the user once for each app.
+# Sign inside-out: helper first (hardened runtime + timestamp, no entitlements),
+# then the app bundle with the AppleEvents entitlement. Never use --deep.
+codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP/Contents/MacOS/rusty-spotlight-ai"
 codesign --force --options runtime --timestamp --entitlements packaging/entitlements.plist --sign "$IDENTITY" "$APP"
 codesign --verify --strict --verbose=2 "$APP"
 

@@ -24,10 +24,10 @@ use objc2_app_kit::{
     NSTableViewDataSource, NSTextAlignment, NSTextField, NSTextView, NSVariableStatusItemLength, NSView, NSViewController,
     NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask, NSWindowToolbarStyle, NSWorkspace,
 };
-use objc2_foundation::{NSInteger, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL};
+use objc2_foundation::{NSInteger, NSObject, NSObjectProtocol, NSPoint, NSRect, NSRectEdge, NSSize, NSString, NSTimer, NSURL};
 
 use crate::config;
-use crate::{ask, scripts};
+use crate::{apple_ai, ask, picker, scripts};
 use crate::hotkey::Mode;
 use crate::theme;
 use crate::ui::{Controller, event_log};
@@ -56,7 +56,9 @@ struct Controls {
     animations: Option<Retained<NSButton>>,
     preview_icon: Option<Retained<NSImage>>,
     currency: Option<Retained<NSPopUpButton>>,
-    ask: Option<Retained<NSPopUpButton>>,
+    ask_picker: Option<Retained<NSButton>>,
+    ask_status: Option<Retained<NSTextField>>,
+    ask_priority_box: Option<Retained<NSView>>,
     /// One switch per plugin, in `plugins::all()`'s order.
     plugins: Vec<Retained<NSSwitch>>,
     learning_note: Option<Retained<NSTextField>>,
@@ -112,6 +114,8 @@ thread_local! {
     static SCRIPT_PROGRAM: RefCell<Option<ScriptProgramState>> = const { RefCell::new(None) };
     /// The conversation on the Scripts page.
     static SCRIPT_CHAT: RefCell<Vec<ChatEntry>> = const { RefCell::new(Vec::new()) };
+    /// Ordered installed/available provider IDs currently shown in Settings › Plugins › Ask.
+    static ASK_PRIORITY_IDS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 
     /// Set while controls are being filled in, so their actions do not save.
     static SYNCING: Cell<bool> = const { Cell::new(false) };
@@ -409,12 +413,24 @@ define_class!(
             }
         }
 
-        #[unsafe(method(askChanged:))]
-        fn ask_changed(&self, sender: &NSPopUpButton) {
-            if let Some(title) = sender.titleOfSelectedItem() {
-                let tool = title.to_string().to_lowercase();
-                save("ask default", || config::set_table_value("ask", "default", &config::quote(&tool)));
-            }
+        #[unsafe(method(askPickerClicked:))]
+        fn ask_picker_clicked(&self, sender: &NSButton) {
+            open_ask_picker(sender, ask::Scope::Ask);
+        }
+
+        #[unsafe(method(askPriorityUp:))]
+        fn ask_priority_up(&self, sender: &NSButton) {
+            move_ask_priority(sender.tag() as usize, -1);
+        }
+
+        #[unsafe(method(askPriorityDown:))]
+        fn ask_priority_down(&self, sender: &NSButton) {
+            move_ask_priority(sender.tag() as usize, 1);
+        }
+
+        #[unsafe(method(scriptPickerClicked:))]
+        fn script_picker_clicked(&self, sender: &NSButton) {
+            open_ask_picker(sender, ask::Scope::Scripts);
         }
 
         #[unsafe(method(pluginChanged:))]
@@ -458,7 +474,7 @@ define_class!(
 
         #[unsafe(method(scriptSend:))]
         fn script_send(&self, _sender: Option<&AnyObject>) {
-            if SCRIPT_WORK.with_borrow(|w| matches!(w, Some(ScriptWork::Answering(_)))) {
+            if SCRIPT_WORK.with_borrow(|w| matches!(w, Some(ScriptWork::Answering { .. }))) {
                 script_cancel();
             } else {
                 script_send();
@@ -941,20 +957,13 @@ fn sync_from(config: &config::Config) {
         if let Some(p) = &c.currency {
             p.setEnabled(crate::plugins::is_on(config, "currency"));
         }
-        if let Some(p) = &c.ask {
-            p.setEnabled(crate::plugins::is_on(config, "ask"));
+        if let Some(b) = &c.ask_picker {
+            b.setEnabled(crate::plugins::is_on(config, "ask"));
         }
         if let Some(p) = &c.currency {
             if let Some(i) = CURRENCIES.iter().position(|t| t.starts_with(&config.default_currency)) {
                 p.selectItemAtIndex(i as NSInteger);
             }
-        }
-        if let Some(p) = &c.ask {
-            p.removeAllItems();
-            for tool in config.ask.tools.keys() {
-                p.addItemWithTitle(&ns(&crate::ui::display_name(tool)));
-            }
-            p.selectItemWithTitle(&ns(&crate::ui::display_name(&config.ask.default)));
         }
         PREVIEW.with_borrow(|t| {
             if let Some(t) = t {
@@ -971,10 +980,213 @@ fn sync_from(config: &config::Config) {
             list.load(config);
         }
     });
+    sync_ask_ui(config);
     paint_plugin_rows();
     SYNCING.set(false);
     refresh();
     shortcut_changed();
+}
+
+/// Format the selector button title for Ask or Scripts.
+fn ask_picker_title(ask_cfg: &config::Ask, scope: ask::Scope, apple: &apple_ai::Status) -> String {
+    let resolved = ask::resolve_with(ask_cfg, scope, None, apple, |id| {
+        ask::is_provider_installed(ask_cfg, id, apple)
+    });
+    let summary = match &resolved {
+        Ok(r) => r.display_label(),
+        Err(_) => "None installed".to_string(),
+    };
+    match scope {
+        ask::Scope::Ask => {
+            if ask_cfg.default.trim().is_empty() || ask_cfg.default.trim().eq_ignore_ascii_case("auto") {
+                format!("Auto · {summary} ▾")
+            } else {
+                format!("{summary} ▾")
+            }
+        }
+        ask::Scope::Scripts => {
+            if ask_cfg.scripts.provider.trim().is_empty() {
+                format!("Same as Ask · {summary} ▾")
+            } else {
+                format!("{summary} ▾")
+            }
+        }
+    }
+}
+
+/// Refresh the Default AI button, Apple Intelligence status line, installed-provider
+/// priority list, and Scripts composer chip.
+fn sync_ask_ui(config: &config::Config) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let apple = apple_ai::status();
+    let ask_on = crate::plugins::is_on(config, "ask");
+    let order = ask::effective_priority(&config.ask, &apple);
+    ASK_PRIORITY_IDS.set(order.clone());
+
+    let ask_title = ask_picker_title(&config.ask, ask::Scope::Ask, &apple);
+    let scripts_title = ask_picker_title(&config.ask, ask::Scope::Scripts, &apple);
+
+    CONTROLS.with_borrow(|c| {
+        if let Some(btn) = &c.ask_picker {
+            btn.setTitle(&ns(&ask_title));
+            btn.setEnabled(ask_on);
+        }
+        if let Some(note) = &c.ask_status {
+            if apple.is_available() {
+                note.setStringValue(&ns("● Apple Intelligence ready on-device"));
+                note.setTextColor(Some(&NSColor::systemGreenColor()));
+            } else {
+                note.setStringValue(&ns(&format!("Apple Intelligence: {}", apple.summary())));
+                note.setTextColor(Some(&NSColor::secondaryLabelColor()));
+            }
+        }
+        if let Some(container) = &c.ask_priority_box {
+            for sub in container.subviews().iter() {
+                sub.removeFromSuperview();
+            }
+            let bounds = container.bounds();
+            let w = bounds.size.width;
+            let h = bounds.size.height;
+            if order.is_empty() {
+                let empty = label("No installed providers detected. Install claude, codex, or grok, or turn on Apple Intelligence.", 11.5, true, mtm);
+                empty.setFrame(NSRect::new(NSPoint::new(12.0, (h - 32.0) / 2.0), NSSize::new(w - 24.0, 32.0)));
+                container.addSubview(&empty);
+            } else {
+                let t = target();
+                let row_h = 34.0;
+                for (i, id) in order.iter().enumerate() {
+                    let y_top = 8.0 + i as f64 * (row_h + 4.0);
+                    if y_top + row_h > h - 4.0 {
+                        break;
+                    }
+                    let y = h - y_top - row_h;
+                    let card = rounded_box(6.0, mtm);
+                    card.setFillColor(&NSColor::labelColor().colorWithAlphaComponent(0.055));
+                    card.setFrame(NSRect::new(NSPoint::new(8.0, y), NSSize::new(w - 16.0, row_h)));
+                    container.addSubview(&card);
+
+                    let rank = label(&format!("{}.", i + 1), 12.0, true, mtm);
+                    rank.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(11.5, unsafe { NSFontWeightMedium })));
+                    rank.setFrame(NSRect::new(NSPoint::new(16.0, y + 9.0), NSSize::new(22.0, 16.0)));
+                    container.addSubview(&rank);
+
+                    let name_text = if id == apple_ai::PROVIDER_ID {
+                        format!("{}  (On-device)", ask::provider_display_name(id))
+                    } else {
+                        ask::provider_display_name(id)
+                    };
+                    let name = label(&name_text, 12.5, false, mtm);
+                    name.setFrame(NSRect::new(NSPoint::new(38.0, y + 8.0), NSSize::new(w - 116.0, 18.0)));
+                    container.addSubview(&name);
+
+                    let up = NSButton::new(mtm);
+                    up.setTitle(&ns("↑"));
+                    up.setBezelStyle(NSBezelStyle::SmallSquare);
+                    up.setTag(i as NSInteger);
+                    up.setEnabled(ask_on && i > 0);
+                    up.setToolTip(Some(&ns("Move up in priority")));
+                    unsafe {
+                        up.setTarget(Some(&t));
+                        up.setAction(Some(sel!(askPriorityUp:)));
+                    }
+                    up.setFrame(NSRect::new(NSPoint::new(w - 64.0, y + 6.0), NSSize::new(24.0, 22.0)));
+                    container.addSubview(&up);
+
+                    let down = NSButton::new(mtm);
+                    down.setTitle(&ns("↓"));
+                    down.setBezelStyle(NSBezelStyle::SmallSquare);
+                    down.setTag(i as NSInteger);
+                    down.setEnabled(ask_on && i + 1 < order.len());
+                    down.setToolTip(Some(&ns("Move down in priority")));
+                    unsafe {
+                        down.setTarget(Some(&t));
+                        down.setAction(Some(sel!(askPriorityDown:)));
+                    }
+                    down.setFrame(NSRect::new(NSPoint::new(w - 37.0, y + 6.0), NSSize::new(24.0, 22.0)));
+                    container.addSubview(&down);
+                }
+            }
+        }
+    });
+
+    SCRIPT_PANE.with_borrow(|pane| {
+        if let Some(p) = pane {
+            p.model_chip.setTitle(&ns(&scripts_title));
+        }
+    });
+}
+
+fn open_ask_picker(anchor: &NSButton, scope: ask::Scope) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let cfg = controller().map(|c| c.config()).unwrap_or_else(|| config::load(None).config);
+    let current = match scope {
+        ask::Scope::Ask => picker::Selection {
+            provider: cfg.ask.default.clone(),
+            model: cfg.ask.model.clone(),
+            effort: cfg.ask.effort.clone(),
+        },
+        ask::Scope::Scripts => picker::Selection {
+            provider: cfg.ask.scripts.provider.clone(),
+            model: cfg.ask.scripts.model.clone(),
+            effort: cfg.ask.scripts.effort.clone(),
+        },
+    };
+    let edge = match scope {
+        ask::Scope::Ask => NSRectEdge::MinY,
+        ask::Scope::Scripts => NSRectEdge::MaxY,
+    };
+    picker::show(
+        anchor,
+        edge,
+        scope,
+        cfg.ask.clone(),
+        current,
+        move |sel| {
+            match scope {
+                ask::Scope::Ask => {
+                    let pairs = [
+                        ("default", config::quote(&sel.provider)),
+                        ("model", config::quote(&sel.model)),
+                        ("effort", config::quote(&sel.effort)),
+                    ];
+                    save("ask selection", || config::set_table_values("ask", &pairs));
+                }
+                ask::Scope::Scripts => {
+                    let pairs = [
+                        ("provider", config::quote(&sel.provider)),
+                        ("model", config::quote(&sel.model)),
+                        ("effort", config::quote(&sel.effort)),
+                    ];
+                    save("ask.scripts selection", || config::set_table_values("ask.scripts", &pairs));
+                    // If the editor still only shows the initial greeting, refresh it for Apple Intelligence hints.
+                    let only_greeting = SCRIPT_CHAT.with_borrow(|chat| chat.len() == 1 && !chat[0].user && !chat[0].in_history);
+                    if only_greeting {
+                        script_chat_reset();
+                    }
+                }
+            }
+            sync();
+        },
+        mtm,
+    );
+}
+
+fn move_ask_priority(index: usize, delta: isize) {
+    let next_order = ASK_PRIORITY_IDS.with_borrow(|order| {
+        let target_idx = index as isize + delta;
+        if index >= order.len() || target_idx < 0 || target_idx as usize >= order.len() {
+            return None;
+        }
+        let mut updated = order.clone();
+        updated.swap(index, target_idx as usize);
+        Some(updated)
+    });
+    if let Some(updated) = next_order {
+        save("ask priority", || {
+            config::set_table_value("ask", "priority", &config::quote_list(&updated))
+        });
+        sync();
+    }
 }
 
 // ---------------------------------------------------------------- layout
@@ -1267,6 +1479,7 @@ fn symbol_view(name: &str, size: f64, mtm: MainThreadMarker) -> Retained<NSImage
 
 /// Show one plugin's page and mark its row.
 fn select_plugin(row: NSInteger) {
+    picker::close();
     let count = crate::plugins::all().count() as NSInteger;
     let row = if (0..count).contains(&row) { row } else { PLUGIN_SHOWN.get() };
     PLUGIN_SHOWN.set(row);
@@ -1361,10 +1574,29 @@ fn plugin_pane(index: usize, meta: &crate::plugins::Meta, mtm: MainThreadMarker)
             LISTS.with_borrow_mut(|l| l.push(links));
         }
         "ask" => {
-            let ask = popup(&[], sel!(askChanged:), mtm);
-            f.row("Ask with:", &ask, 150.0, 26.0);
-            f.note("“? question” goes to this tool; “?codex question” picks another. Add tools under [ask.tools] in the configuration file.");
-            CONTROLS.with_borrow_mut(|c| c.ask = Some(ask));
+            let ask_picker = button("Auto ▾", sel!(askPickerClicked:), mtm);
+            ask_picker.setFont(Some(&NSFont::systemFontOfSize_weight(12.5, unsafe { NSFontWeightMedium })));
+            f.row("Default AI:", &ask_picker, 290.0, 28.0);
+            let ask_status = f.note("Checking Apple Intelligence…");
+            f.gap(12.0);
+
+            f.caption("Priority:", 17.0);
+            let prio_w = PANE_W - PANE_LABEL_W - 42.0;
+            let prio_h = 168.0;
+            let prio_frame = rounded_box(8.0, mtm);
+            prio_frame.setFillColor(&NSColor::labelColor().colorWithAlphaComponent(0.035));
+            prio_frame.setBorderWidth(1.0);
+            prio_frame.setBorderColor(&NSColor::labelColor().colorWithAlphaComponent(0.12));
+            f.place(&prio_frame, f.control_x(), f.y, prio_w, prio_h);
+            let prio_box = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
+            f.place(&prio_box, f.control_x(), f.y, prio_w, prio_h);
+            f.y += prio_h;
+            f.note("Fallback order among installed providers when Default AI is Auto or a saved CLI is missing. Use “?codex” or “?apple” per query.");
+            CONTROLS.with_borrow_mut(|c| {
+                c.ask_picker = Some(ask_picker);
+                c.ask_status = Some(ask_status);
+                c.ask_priority_box = Some(prio_box);
+            });
         }
         "currency" => {
             let currency = popup(CURRENCIES, sel!(currencyChanged:), mtm);
@@ -1444,7 +1676,8 @@ struct ScriptPane {
     chat: Retained<NSScrollView>,
     bubbles: Retained<NSView>,
     /// The message box: a rounded box holding the text, a placeholder shown
-    /// while it is empty, and the send/cancel button.
+    /// while it is empty, the model picker chip above it, and the send/cancel button.
+    model_chip: Retained<NSButton>,
     input_box: Retained<NSBox>,
     input_scroll: Retained<NSScrollView>,
     input: Retained<NSTextView>,
@@ -1474,10 +1707,24 @@ struct ScriptPane {
 /// What the page is waiting for. One thing at a time.
 enum ScriptWork {
     /// The assistant is answering the last message.
-    Answering(ask::Request),
+    Answering {
+        request: ask::Request,
+        resolved: ask::Resolved,
+        /// Precomputed history-free `(instructions, prompt)` for 1-shot retry
+        /// when Apple Intelligence hits `exceededContextWindowSize`.
+        retry_payload: Option<(String, String)>,
+        retried_overflow: bool,
+        repaired_compile: bool,
+    },
     /// Compiling the script it wrote, to say whether it compiles; `said` is
     /// what it said along with the script, and `code` is the exact snapshot compiled.
-    Checking { said: String, code: String, check: std::sync::mpsc::Receiver<Result<(), String>> },
+    Checking {
+        said: String,
+        code: String,
+        resolved: ask::Resolved,
+        repaired_compile: bool,
+        check: std::sync::mpsc::Receiver<Result<(), String>>,
+    },
     /// Compiling before a save: only a script that compiles is kept.
     Saving {
         alias: String,
@@ -1489,6 +1736,7 @@ enum ScriptWork {
 
 const CHAT_W: f64 = 272.0;
 const CHAT_HELLO: &str = "Say what the script should do. After that, each message changes the script, or replaces it if you ask for something else. Ask for a review to hear what it does and what could go wrong.\n\nThe script’s first line, a comment, is what the launcher shows under its alias.";
+const CHAT_HELLO_APPLE: &str = "Say what the script should do. After that, each message changes the script, or replaces it if you ask for something else.\n\nUsing **Apple Intelligence** on-device: short scripts work best; for card programs or long reviews, switch to Claude, Codex, or Grok in the picker below.";
 
 /// A bordered, scrolling text area in plain text.
 fn text_area(editable: bool, mono: bool, mtm: MainThreadMarker) -> (Retained<NSScrollView>, Retained<NSTextView>) {
@@ -1527,6 +1775,18 @@ fn script_pane(f: &mut Form, mtm: MainThreadMarker) {
     chat.setDocumentView(Some(&bubbles));
     f.view.addSubview(&chat);
 
+    let t = target();
+    let model_chip = NSButton::new(mtm);
+    model_chip.setTitle(&ns("Same as Ask ▾"));
+    model_chip.setBezelStyle(NSBezelStyle::Push);
+    model_chip.setFont(Some(&NSFont::systemFontOfSize_weight(11.5, unsafe { NSFontWeightMedium })));
+    model_chip.setToolTip(Some(&ns("Choose provider, model, and thinking level for Scripts chat")));
+    unsafe {
+        model_chip.setTarget(Some(&t));
+        model_chip.setAction(Some(sel!(scriptPickerClicked:)));
+    }
+    f.view.addSubview(&model_chip);
+
     let input_box = rounded_box(15.0, mtm);
     input_box.setFillColor(&NSColor::labelColor().colorWithAlphaComponent(0.07));
     input_box.setBorderWidth(1.0);
@@ -1543,7 +1803,6 @@ fn script_pane(f: &mut Form, mtm: MainThreadMarker) {
     input.setDrawsBackground(false);
     input.setFont(Some(&NSFont::systemFontOfSize(13.0)));
     input.setTextContainerInset(NSSize::new(4.0, 6.0));
-    let t = target();
     unsafe {
         let _: () = msg_send![&*input, setDelegate: &*t];
     }
@@ -1628,6 +1887,7 @@ fn script_pane(f: &mut Form, mtm: MainThreadMarker) {
     let as_view = |v: &NSView| v.retain();
     let editor = vec![
         as_view(&chat),
+        as_view(&model_chip),
         as_view(&input_box),
         as_view(&placeholder),
         as_view(&input_scroll),
@@ -1644,6 +1904,7 @@ fn script_pane(f: &mut Form, mtm: MainThreadMarker) {
     SCRIPT_PANE.set(Some(ScriptPane {
         chat,
         bubbles,
+        model_chip,
         input_box,
         input_scroll,
         input,
@@ -1747,11 +2008,14 @@ fn script_input_layout() {
             v.setFrame(NSRect::new(NSPoint::new(x, PLUGINS_H - top - h), NSSize::new(w, h)));
         };
         let (x, box_top) = (28.0, p.bottom - h);
+        let chip_h = 24.0;
+        let chip_top = box_top - 6.0 - chip_h;
+        place(&p.model_chip, x, chip_top, CHAT_W, chip_h);
         place(&p.input_box, x, box_top, CHAT_W, h);
         place(&p.input_scroll, x + 6.0, box_top + 2.0, CHAT_W - 6.0 - 34.0, h - 4.0);
         place(&p.placeholder, x + 15.0, box_top + 8.0, CHAT_W - 54.0, 17.0);
         place(&p.send, x + CHAT_W - 31.0, p.bottom - 30.0, 26.0, 26.0);
-        place(&p.chat, x, p.top, CHAT_W, box_top - 8.0 - p.top);
+        place(&p.chat, x, p.top, CHAT_W, chip_top - 6.0 - p.top);
         p.placeholder.setHidden(p.input.string().length() > 0 || p.chat.isHidden());
     });
     script_chat_draw();
@@ -1902,7 +2166,10 @@ fn script_refresh_index_if_visible() {
 // ---- the conversation
 
 fn script_chat_reset() {
-    SCRIPT_CHAT.set(vec![ChatEntry { user: false, text: CHAT_HELLO.to_string(), in_history: false }]);
+    let ask_cfg = controller().map(|c| c.config().ask).unwrap_or_else(|| config::load(None).config.ask);
+    let apple_active = ask::resolve(&ask_cfg, ask::Scope::Scripts, None).is_ok_and(|r| r.is_apple());
+    let intro = if apple_active { CHAT_HELLO_APPLE } else { CHAT_HELLO };
+    SCRIPT_CHAT.set(vec![ChatEntry { user: false, text: intro.to_string(), in_history: false }]);
     script_input_layout();
 }
 
@@ -1993,22 +2260,10 @@ fn script_has_unsaved() -> bool {
     alias.trim() != loaded_alias.trim() || code != loaded_code || prog_dirty
 }
 
-/// The assistant in the conversation: Ask's default, from the live config.
-fn script_tool() -> (String, Vec<String>) {
-    let ask = controller().map(|c| c.config().ask).unwrap_or_else(|| config::load(None).config.ask);
-    let mut command = ask.tools.get(&ask.default).cloned().unwrap_or_default();
-    // When invoking Claude for script authoring, disable built-in tools at the CLI level
-    // so it only returns text (leaving the user's shared [ask.tools] untouched).
-    let is_claude = command
-        .first()
-        .and_then(|p| std::path::Path::new(p).file_name())
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n == "claude");
-    if is_claude && !command.iter().any(|a| a == "--tools" || a.starts_with("--tools=")) {
-        command.push("--tools".to_string());
-        command.push(String::new());
-    }
-    (crate::ui::display_name(&ask.default), command)
+/// Resolve the assistant for Scripts chat from the live config.
+fn script_resolved() -> Result<ask::Resolved, String> {
+    let ask_cfg = controller().map(|c| c.config().ask).unwrap_or_else(|| config::load(None).config.ask);
+    ask::resolve(&ask_cfg, ask::Scope::Scripts, None)
 }
 
 /// Toggle editor controls while background work is in flight.
@@ -2019,6 +2274,7 @@ fn script_set_busy(busy: bool, cancellable: bool) {
         for button in &pane.buttons {
             button.setEnabled(!busy);
         }
+        pane.model_chip.setEnabled(!busy);
         pane.tabs.setEnabled(!busy);
         pane.alias.setEditable(!busy);
         pane.code.setEditable(!busy);
@@ -2039,7 +2295,7 @@ fn script_set_busy(busy: bool, cancellable: bool) {
 /// Start waiting on `work`, saying what is going on: editor controls are locked
 /// until it is done.
 fn script_begin(work: ScriptWork, saying: &str) {
-    let cancellable = matches!(work, ScriptWork::Answering(_));
+    let cancellable = matches!(work, ScriptWork::Answering { .. });
     SCRIPT_WORK.set(Some(work));
     SCRIPT_BACK_WARNED.set(false);
     script_chat_push(false, saying, false);
@@ -2055,10 +2311,10 @@ fn script_begin(work: ScriptWork, saying: &str) {
 
 /// Cancel an in-flight assistant request and unlock the editor immediately.
 fn script_cancel() {
-    if !SCRIPT_WORK.with_borrow(|w| matches!(w, Some(ScriptWork::Answering(_)))) {
+    if !SCRIPT_WORK.with_borrow(|w| matches!(w, Some(ScriptWork::Answering { .. }))) {
         return;
     }
-    // Dropping `ScriptWork::Answering(request)` kills the child process.
+    // Dropping `ScriptWork::Answering` kills the child process.
     SCRIPT_WORK.set(None);
     if let Some(timer) = SCRIPT_TIMER.take() {
         timer.invalidate();
@@ -2078,6 +2334,13 @@ fn script_send() {
     if message.is_empty() {
         return;
     }
+    let resolved = match script_resolved() {
+        Ok(r) => r,
+        Err(err) => {
+            script_remind(&err);
+            return;
+        }
+    };
     let code = script_texts().map(|(_, code)| code).unwrap_or_default();
     // Only actual user/assistant turns, compile errors, and risk verdicts go along.
     let earlier: Vec<(bool, String)> = SCRIPT_CHAT.with_borrow(|chat| {
@@ -2088,13 +2351,28 @@ fn script_send() {
     let program = SCRIPT_PROGRAM
         .with_borrow(|p| p.clone())
         .filter(|p| named.as_deref() == Some(p.name.as_str()));
-    let prompt = scripts::prompt(
-        &code,
-        program.as_ref().map(|p| (p.name.as_str(), p.text.as_str())),
-        &earlier,
-        &message,
-    );
-    let (name, command) = script_tool();
+    let prog_ref = program.as_ref().map(|p| (p.name.as_str(), p.text.as_str()));
+
+    let (instructions, prompt, retry_payload) = if resolved.is_apple() {
+        match scripts::prompt_compact(&code, prog_ref, &earlier, &message, true) {
+            Ok((inst, body)) => {
+                let retry = if !earlier.is_empty() {
+                    scripts::prompt_compact(&code, prog_ref, &[], &message, false).ok()
+                } else {
+                    None
+                };
+                (inst, body, retry)
+            }
+            Err(why) => {
+                script_remind(&why);
+                return;
+            }
+        }
+    } else {
+        (String::new(), scripts::prompt(&code, prog_ref, &earlier, &message), None)
+    };
+
+    let name = resolved.ask_heading();
     SCRIPT_PANE.with_borrow(|pane| {
         if let Some(pane) = pane {
             pane.input.setString(&ns(""));
@@ -2102,8 +2380,17 @@ fn script_send() {
     });
     script_chat_push(true, &message, true);
     script_input_layout();
-    match ask::start_prompt(&command, &prompt) {
-        Ok(request) => script_begin(ScriptWork::Answering(request), &format!("{name} is thinking…")),
+    match ask::start_resolved_scripts(&resolved, &instructions, &prompt) {
+        Ok(request) => script_begin(
+            ScriptWork::Answering {
+                request,
+                resolved,
+                retry_payload,
+                retried_overflow: false,
+                repaired_compile: false,
+            },
+            &format!("{name} is thinking…"),
+        ),
         Err(error) => script_chat_push(false, &format!("{name} could not be started: {error}"), false),
     }
 }
@@ -2284,14 +2571,48 @@ fn script_tick() {
     // What to say now that the work is done, and whether the assistant should see it in `earlier`.
     let done: Option<(String, bool)> = match SCRIPT_WORK.take() {
         None => Some((String::new(), false)),
-        Some(ScriptWork::Answering(request)) => {
-            let late = (request.started.elapsed() > ask::DEADLINE).then(|| Err("no answer in time".to_string()));
+        Some(ScriptWork::Answering {
+            request,
+            resolved,
+            retry_payload,
+            retried_overflow,
+            repaired_compile,
+        }) => {
+            let late = (request.started.elapsed() > ask::DEADLINE)
+                .then(|| Err(ask::AskError::other("no answer in time")));
             match request.poll().or(late) {
                 None => {
-                    SCRIPT_WORK.set(Some(ScriptWork::Answering(request)));
+                    SCRIPT_WORK.set(Some(ScriptWork::Answering {
+                        request,
+                        resolved,
+                        retry_payload,
+                        retried_overflow,
+                        repaired_compile,
+                    }));
                     None
                 }
-                Some(Err(error)) => Some((format!("No answer: {error}"), false)),
+                Some(Err(error)) => {
+                    if error.kind == ask::ErrorKind::ContextOverflow && !retried_overflow {
+                        if let Some((inst, body)) = retry_payload {
+                            if let Ok(retry_req) = ask::start_resolved_scripts(&resolved, &inst, &body) {
+                                SCRIPT_WORK.set(Some(ScriptWork::Answering {
+                                    request: retry_req,
+                                    resolved,
+                                    retry_payload: None,
+                                    retried_overflow: true,
+                                    repaired_compile,
+                                }));
+                                script_chat_settle("Shortening context and retrying on Apple Intelligence…", false);
+                                script_set_busy(true, true);
+                                return;
+                            }
+                        }
+                    }
+                    if error.kind == ask::ErrorKind::ModelNotReady {
+                        let _ = crate::apple_ai::refresh_status();
+                    }
+                    Some((format!("No answer: {}", error.message), false))
+                }
                 Some(Ok(output)) => {
                     let scripts::Reply { script, program, mut said } = scripts::split(&output);
                     if let Some((name, text)) = program {
@@ -2328,7 +2649,13 @@ fn script_tick() {
                                 });
                             }
                             let check = scripts::check_in_background(&code);
-                            SCRIPT_WORK.set(Some(ScriptWork::Checking { said, code, check }));
+                            SCRIPT_WORK.set(Some(ScriptWork::Checking {
+                                said,
+                                code,
+                                resolved,
+                                repaired_compile,
+                                check,
+                            }));
                             script_chat_settle("Written. Checking that it compiles…", false);
                             script_set_busy(true, false);
                             None
@@ -2337,15 +2664,35 @@ fn script_tick() {
                 }
             }
         }
-        Some(ScriptWork::Checking { said, code, check }) => {
+        Some(ScriptWork::Checking { said, code, resolved, repaired_compile, check }) => {
             let said = if said.is_empty() { "The script is on the right.".to_string() } else { said };
             match check.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    SCRIPT_WORK.set(Some(ScriptWork::Checking { said, code, check }));
+                    SCRIPT_WORK.set(Some(ScriptWork::Checking { said, code, resolved, repaired_compile, check }));
                     None
                 }
                 Err(_) => Some((format!("{said}\nIt could not be checked."), true)),
-                Ok(Err(error)) => Some((format!("{said}\nIt does not compile yet ({error}). Tell me what to fix."), true)),
+                Ok(Err(error)) => {
+                    // 1-shot automatic compile repair for on-device Apple Intelligence.
+                    if resolved.is_apple() && !repaired_compile {
+                        let fix_msg = format!("Fix this osacompile error and return the complete fixed AppleScript: {error}");
+                        if let Ok((inst, body)) = scripts::prompt_compact(&code, None, &[], &fix_msg, false) {
+                            if let Ok(req) = ask::start_resolved_scripts(&resolved, &inst, &body) {
+                                SCRIPT_WORK.set(Some(ScriptWork::Answering {
+                                    request: req,
+                                    resolved,
+                                    retry_payload: None,
+                                    retried_overflow: true,
+                                    repaired_compile: true,
+                                }));
+                                script_chat_settle(&format!("Compile error ({error}). Fixing once with Apple Intelligence…"), false);
+                                script_set_busy(true, true);
+                                return;
+                            }
+                        }
+                    }
+                    Some((format!("{said}\nIt does not compile yet ({error}). Tell me what to fix."), true))
+                }
                 Ok(Ok(())) => Some((format!("{said}\n{}", script_verdict(&code)), true)),
             }
         }
@@ -2559,6 +2906,8 @@ pub fn show(controller: &Controller) {
         WINDOW.set(Some(w.clone()));
         w
     });
+    let _ = apple_ai::refresh_status();
+    ask::refresh_model_catalogs();
     sync_from(&controller.config());
     script_refresh_index_if_visible();
     // An agent app has to be made active for its window to take the keyboard.

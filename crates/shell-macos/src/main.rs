@@ -8,6 +8,7 @@
 //!   RS_HOTKEY    overrides `hotkey` in config.toml, e.g. `option+space`
 //!   RS_DEBUG     any value: log show timings to stderr
 
+mod apple_ai;
 mod apps;
 mod ask;
 mod brew;
@@ -20,6 +21,7 @@ mod files;
 mod hotkey;
 mod keytap;
 mod markdown;
+mod picker;
 mod plugins;
 mod rates;
 mod scripts;

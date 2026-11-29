@@ -11,15 +11,33 @@ LOGS="$HOME/Library/Logs/rusty-spotlight"
 
 cargo build --release
 
+# Build the optional on-device Apple Intelligence helper when swiftc is available.
+HELPER=""
+if command -v swiftc >/dev/null 2>&1; then
+  ARCH="$(uname -m)"
+  EXTRA=""
+  if [ "$ARCH" = "arm64" ]; then
+    EXTRA="-Xlinker -weak_framework -Xlinker FoundationModels"
+  fi
+  # shellcheck disable=SC2086
+  if swiftc -O -parse-as-library -target "${ARCH}-apple-macos14.0" $EXTRA scripts/apple-ai.swift -o target/release/rusty-spotlight-ai 2>/dev/null; then
+    HELPER="target/release/rusty-spotlight-ai"
+  fi
+fi
+
 # Stop whatever copy is running, whether started by hand or at login.
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
 pkill -x rusty-spotlight 2>/dev/null || true
 
 mkdir -p "$LOGS"
-scripts/bundle.sh "$APP" target/release/rusty-spotlight "$LABEL"
+scripts/bundle.sh "$APP" target/release/rusty-spotlight "$LABEL" "$HELPER"
+# Sign inside-out (helper first with no entitlements, then the app bundle).
 # Signed for this Mac only (ad hoc); enough to run here, not to give to anyone else.
 # The requirement names the bundle identifier instead of this build's hash, so
 # a permission granted once (Input Monitoring) still applies after a rebuild.
+if [ -f "$APP/Contents/MacOS/rusty-spotlight-ai" ]; then
+  codesign --force --sign - "$APP/Contents/MacOS/rusty-spotlight-ai"
+fi
 codesign --force --sign - -r="designated => identifier \"$LABEL\"" "$APP"
 # Have Finder and the Dock pick up the icon of the new copy.
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP" 2>/dev/null || true

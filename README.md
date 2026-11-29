@@ -17,7 +17,7 @@ A fast Spotlight replacement for macOS, written in Rust. It looks and moves like
 - **Websites:** `gh rust-lang/rust`, `yt lofi`, or a bare address such as `github.com`.
 - **Files and folders** (off until you switch it on): `file notes` lists files and folders by name; `folder notes` lists folders. Names come from the index macOS already keeps.
 - **Clipboard history** (off until you switch it on): `clip` shows recent copies, including images and files. Return puts the selected one back on the clipboard.
-- **Ask:** `? how do I untar a file` sends the question to an assistant command-line tool on your Mac (Claude Code, Codex or Grok) and shows the answer.
+- **Ask:** `? how do I untar a file` sends the question to an installed assistant CLI (Claude Code, Codex, or Grok) or on-device Apple Intelligence (`?apple`, or automatically when no CLI is installed) and shows the answer. Pick provider, model, thinking level, and fallback priority in Settings › Plugins › Ask.
 - **System Settings:** `bluetooth`, `night shift`, `text replacements`, `tap to click`, `microphone` open that pane, or that section inside it, directly. Results sit among your apps, each with its pane's icon.
 - **Command-K:** shows the selected result's other actions: Show in Finder, Copy Path, Quit, Copy Link, Pin, Delete, ask another tool.
 
@@ -151,15 +151,17 @@ Pressing the shortcut again closes the panel; pressing another plugin's shortcut
 
 ## Ask (optional)
 
-`?` questions go to an assistant command-line tool that is already installed and signed in on your Mac. Nothing is set up by Rusty Spotlight itself, and it holds no API keys.
+`?` questions go to an assistant CLI installed and signed in on your Mac, or to on-device **Apple Intelligence** (`FoundationModels`, Apple silicon running macOS 26 or later) when no CLI is installed. Nothing is set up by Rusty Spotlight itself, and it holds no API keys.
 
 | Type | Tool | Expected at |
 |---|---|---|
-| `? question` | [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (the default) | `~/.local/bin/claude` |
+| `? question` | Default AI (Auto follows priority: Claude → Codex → Grok → Apple Intelligence) | Configured in Settings › Plugins › Ask |
+| `?claude question` | [Claude Code](https://docs.anthropic.com/en/docs/claude-code) | `~/.local/bin/claude` |
 | `?codex question` | [Codex CLI](https://github.com/openai/codex) | `codex` on your PATH |
 | `?grok question` | Grok CLI | `grok` on your PATH |
+| `?apple question` | Apple Intelligence (on-device) | macOS 26+ on Apple silicon |
 
-To change the default tool, use Settings › Plugins › Ask. To add a tool or change a path, edit `[ask.tools]` in the configuration file. Without any of these tools, everything else still works.
+In **Settings › Plugins › Ask**, open the 3-column picker to choose a provider, model, and thinking level (or Auto), and reorder fallback priority among installed providers. In **Settings › Plugins › Scripts**, click the model chip above the chat box to inherit Ask or pick a dedicated model for script writing. To add a custom CLI tool or change a path, edit `[ask.tools]` in the configuration file. Without any assistant, everything else still works.
 
 ## Configuration
 

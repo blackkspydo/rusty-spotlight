@@ -274,11 +274,12 @@ enum Kind {
     /// A calculation or conversion: Return copies `copy`.
     Value { expression: String, copy: String, note: Option<String> },
     /// A question for an assistant tool: Return sends it (or retries).
-    Ask { tool: String, question: String, pending: bool },
+    /// `tool` is empty for default/auto, or an explicit provider ID (`"claude"`, `"apple"`, …).
+    Ask { tool: String, resolved_provider: String, question: String, pending: bool },
     /// Something the user should know (a broken configuration file): Return opens `path`.
     Notice { path: String },
     /// The tool's answer: Return copies it.
-    Answer { tool: String, text: String, height: f64, truncated: bool },
+    Answer { tool: String, provider: String, text: String, height: f64, truncated: bool },
     /// The card under a script's row (see `cards`). Clicking it keeps the card open in a window.
     Card { saved: scripts::Saved },
     /// A clipboard item. Return puts it back on the clipboard.
@@ -369,6 +370,10 @@ impl Row {
 struct AskRun {
     /// The whole typed query it belongs to; a different query abandons it.
     query: String,
+    /// Snapshotted label so Settings edits cannot relabel an in-flight answer.
+    label: String,
+    /// Snapshotted provider ID that answered (or failed).
+    provider: String,
     request: Option<ask::Request>,
     outcome: Option<Result<String, String>>,
 }
@@ -2071,13 +2076,17 @@ impl Controller {
                 let joined = format!("{expression}{} {}", if row.id == "time" { ":" } else { " =" }, row.title);
                 add(format!("Copy “{joined}”"), Act::Copy(joined), "doc.on.doc");
             }
-            Kind::Ask { pending: false, tool, .. } | Kind::Answer { tool, .. } => {
+            Kind::Ask { pending: false, resolved_provider, .. } | Kind::Answer { provider: resolved_provider, .. } => {
                 let config = s.config.borrow();
                 let query = s.query.borrow();
-                if let Some((_, question)) = config::ask_query(&config, &query) {
-                    for other in config.ask.tools.keys().filter(|t| *t != tool) {
+                if let Some((_, question)) = config::ask_query_explicit(&config, &query) {
+                    let apple = crate::apple_ai::status();
+                    for other in ask::effective_priority(&config.ask, &apple)
+                        .into_iter()
+                        .filter(|p| p != resolved_provider)
+                    {
                         let act = Act::AskWith { tool: other.clone(), question: question.to_string() };
-                        add(format!("Ask {} Instead", display_name(other)), act, "sparkles");
+                        add(format!("Ask {} Instead", display_name(&other)), act, "sparkles");
                     }
                 }
             }
@@ -2623,46 +2632,96 @@ impl Controller {
     // ------------------------------------------------------------ ask
 
     fn ask_row(&self, query: &str, tool: &str, question: &str) -> Row {
-        let name = display_name(tool);
+        let explicit = (!tool.is_empty()).then_some(tool);
+        let resolved = ask::resolve(&self.ivars().config.borrow().ask, ask::Scope::Ask, explicit);
         let run = self.ivars().ask.borrow();
         let run = run.as_ref().filter(|run| run.query == query);
-        let (title, subtitle, kind) = match run.map(|r| (&r.outcome, r.request.is_some())) {
-            Some((Some(Ok(text)), _)) => {
+        let (resolved_provider, idle_title, idle_sub) = match &resolved {
+            Ok(r) => {
+                let heading = r.ask_heading();
+                let label = r.display_label();
+                let sub = if label != display_name(&r.provider) {
+                    format!("{label} · {question}")
+                } else {
+                    question.to_string()
+                };
+                (r.provider.clone(), format!("Ask {heading}"), sub)
+            }
+            Err(why) => {
+                let who = explicit.map(display_name).unwrap_or_else(|| "Assistant".to_string());
+                (tool.to_string(), format!("{who} unavailable"), why.clone())
+            }
+        };
+        let (title, subtitle, kind) = match run.map(|r| (&r.outcome, r.request.is_some(), &r.label, &r.provider)) {
+            Some((Some(Ok(text)), _, label, provider)) => {
                 let (height, truncated) = self.answer_height(text);
                 return Row {
                     id: "answer".into(),
                     title: text.lines().next().unwrap_or("").to_string(),
                     subtitle: None,
-                    kind: Kind::Answer { tool: name, text: text.clone(), height, truncated },
+                    kind: Kind::Answer {
+                        tool: label.clone(),
+                        provider: provider.clone(),
+                        text: text.clone(),
+                        height,
+                        truncated,
+                    },
                 };
             }
-            Some((Some(Err(error)), _)) => (
-                format!("{name} could not answer"),
+            Some((Some(Err(error)), _, label, provider)) => (
+                format!("{label} could not answer"),
                 error.clone(),
-                Kind::Ask { tool: tool.to_string(), question: question.to_string(), pending: false },
+                Kind::Ask {
+                    tool: tool.to_string(),
+                    resolved_provider: provider.clone(),
+                    question: question.to_string(),
+                    pending: false,
+                },
             ),
-            Some((None, true)) => (
-                format!("Asking {name}…"),
+            Some((None, true, label, provider)) => (
+                format!("Asking {label}…"),
                 question.to_string(),
-                Kind::Ask { tool: tool.to_string(), question: question.to_string(), pending: true },
+                Kind::Ask {
+                    tool: tool.to_string(),
+                    resolved_provider: provider.clone(),
+                    question: question.to_string(),
+                    pending: true,
+                },
             ),
             _ => (
-                format!("Ask {name}"),
-                question.to_string(),
-                Kind::Ask { tool: tool.to_string(), question: question.to_string(), pending: false },
+                idle_title,
+                idle_sub,
+                Kind::Ask {
+                    tool: tool.to_string(),
+                    resolved_provider: resolved_provider.clone(),
+                    question: question.to_string(),
+                    pending: false,
+                },
             ),
         };
-        Row { id: format!("ask:{tool}"), title, subtitle: Some(subtitle), kind }
+        let row_id = if resolved_provider.is_empty() { "ask:auto".into() } else { format!("ask:{resolved_provider}") };
+        Row { id: row_id, title, subtitle: Some(subtitle), kind }
     }
 
     fn start_ask(&self, tool: &str, question: &str) {
         let s = self.ivars();
         let query = s.query.borrow().trim().to_string();
-        let command = s.config.borrow().ask.tools.get(tool).cloned().unwrap_or_default();
+        let explicit = (!tool.is_empty()).then_some(tool);
+        let resolved = ask::resolve(&s.config.borrow().ask, ask::Scope::Ask, explicit);
         self.cancel_ask();
-        let run = match ask::start(&command, question) {
-            Ok(request) => AskRun { query, request: Some(request), outcome: None },
-            Err(error) => AskRun { query, request: None, outcome: Some(Err(error)) },
+        let run = match resolved {
+            Ok(res) => {
+                let label = res.ask_heading();
+                let provider = res.provider.clone();
+                match ask::start_resolved_ask(&res, question) {
+                    Ok(request) => AskRun { query, label, provider, request: Some(request), outcome: None },
+                    Err(error) => AskRun { query, label, provider, request: None, outcome: Some(Err(error.message)) },
+                }
+            }
+            Err(error) => {
+                let label = explicit.map(display_name).unwrap_or_else(|| "Assistant".to_string());
+                AskRun { query, label, provider: tool.to_string(), request: None, outcome: Some(Err(error)) }
+            }
         };
         let pending = run.request.is_some();
         *s.ask.borrow_mut() = Some(run);
@@ -2687,9 +2746,10 @@ impl Controller {
             let mut run = s.ask.borrow_mut();
             let Some(run) = run.as_mut() else { return };
             let Some(request) = run.request.as_ref() else { return };
-            let outcome = request.poll().or_else(|| {
-                (request.started.elapsed() > ask::DEADLINE).then(|| Err("no answer in time".to_string()))
-            });
+            let outcome = request
+                .poll()
+                .map(|r| r.map_err(|e| e.message))
+                .or_else(|| (request.started.elapsed() > ask::DEADLINE).then(|| Err("no answer in time".to_string())));
             match outcome {
                 Some(outcome) => {
                     run.request = None; // dropping the request stops the tool if it is still running
@@ -3113,13 +3173,9 @@ fn own_bundle() -> Option<String> {
     path.ends_with(".app").then_some(path)
 }
 
-/// `claude` → `Claude`.
+/// `claude` → `Claude`, `apple` → `Apple Intelligence`.
 pub fn display_name(tool: &str) -> String {
-    let mut chars = tool.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-        None => String::new(),
-    }
+    ask::provider_display_name(tool)
 }
 
 /// Spotlight draws titles and typed text at full strength, where the system

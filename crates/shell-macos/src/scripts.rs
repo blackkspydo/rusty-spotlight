@@ -360,6 +360,123 @@ Do not run tools or modify anything yourself.\n",
     text
 }
 
+/// Target character ceiling (~2,400–2,500 tokens) for Apple Intelligence's
+/// ~4,096-token on-device context window, leaving headroom for the reply.
+pub const APPLE_BUDGET_CHARS: usize = 9_600;
+
+const COMPACT_INSTRUCTIONS: &str = "\
+You write and review macOS AppleScripts for Rusty Spotlight, a keyboard launcher.
+Rules:
+- Scripts run via osascript under a short lowercase alias; arguments after the alias arrive in `on run argv` as `item 1 of argv` (check `count of argv`).
+- Line 1 MUST be a short description comment (`-- Opens mail digest`, <= 60 chars).
+- Optional line 2: `-- icon: App Name` or `-- icon: sf.symbol.name`.
+- Script Editor, exporting apps, and the Dock are never involved.
+- Prefer scripting apps directly over System Events keystrokes; avoid `do shell script` unless necessary; never request administrator privileges.
+- Must compile cleanly with `osacompile`.
+Reply format:
+1. To write/edit a script: at most two short sentences, then the COMPLETE script inside ONE closed ```applescript fenced block. Preserve existing behavior on small edits.
+2. For questions or reviews: concise bullets (<= 10 lines), no ```applescript block; reviews end with **SAFE TO RUN** or **CHANGE FIRST**.";
+
+const COMPACT_CARD_ADDENDUM: &str = "\n\
+Cards: `-- card: name.sh` runs a quick read-only script printing JSON \
+{\"title\",\"note\",\"text\",\"updated\",\"stats\":[{\"label\",\"value\",\"note\",\"tone\"}]}. \
+When writing/editing a card program, put it in a second closed ```card name.sh block.";
+
+/// Strip fenced code blocks from a chat turn and cap its length for compact history.
+fn compact_turn(text: &str) -> String {
+    let mut out = String::new();
+    let mut in_fence = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            if !in_fence {
+                in_fence = true;
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str("[code omitted]");
+            } else {
+                in_fence = false;
+            }
+            continue;
+        }
+        if !in_fence {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(trimmed);
+            }
+        }
+    }
+    if out.chars().count() > 360 {
+        out = out.chars().take(359).chain(['…']).collect();
+    }
+    out
+}
+
+/// Compact `(instructions, prompt)` tailored for Apple Intelligence's ~4,096-token
+/// context window. Never silently truncates the active script: if the script and
+/// message alone exceed the budget, returns `Err` advising the user to switch models.
+pub fn prompt_compact(
+    code: &str,
+    program: Option<(&str, &str)>,
+    earlier: &[(bool, String)],
+    message: &str,
+    include_history: bool,
+) -> Result<(String, String), String> {
+    let low_msg = message.to_lowercase();
+    let card_related = card(code).is_some()
+        || program.is_some()
+        || low_msg.contains("card")
+        || low_msg.contains("chart");
+
+    let mut instructions = String::from(COMPACT_INSTRUCTIONS);
+    if card_related {
+        instructions.push_str(COMPACT_CARD_ADDENDUM);
+    }
+
+    let build_body = |with_history: bool| -> String {
+        let mut body = String::new();
+        if code.trim().is_empty() {
+            body.push_str("Current script: (none yet)\n");
+        } else {
+            body.push_str(&format!("Current script:\n```applescript\n{}\n```\n", code.trim()));
+        }
+        if let Some((name, prog)) = program {
+            body.push_str(&format!("\nCard program ({name}):\n```card {name}\n{}\n```\n", prog.trim()));
+        }
+        if with_history {
+            let from = earlier.len().saturating_sub(2);
+            let recent: Vec<(bool, String)> = earlier[from..]
+                .iter()
+                .map(|(u, s)| (*u, compact_turn(s)))
+                .filter(|(_, s)| !s.is_empty())
+                .collect();
+            if !recent.is_empty() {
+                body.push_str("\nRecent messages:\n");
+                for (u, s) in recent {
+                    body.push_str(&format!("{}: {s}\n", if u { "User" } else { "Assistant" }));
+                }
+            }
+        }
+        body.push_str(&format!("\nRequest: {message}"));
+        body
+    };
+
+    let body = build_body(include_history);
+    if instructions.len() + body.len() <= APPLE_BUDGET_CHARS {
+        return Ok((instructions, body));
+    }
+    if include_history {
+        let trimmed = build_body(false);
+        if instructions.len() + trimmed.len() <= APPLE_BUDGET_CHARS {
+            return Ok((instructions, trimmed));
+        }
+    }
+    Err("This script is too long for Apple Intelligence’s ~4,000-token on-device window. Switch to Claude, Codex, or Grok in the model picker above the chat box.".to_string())
+}
+
 /// What an assistant printed, taken apart.
 #[derive(Debug, Default, PartialEq)]
 pub struct Reply {
@@ -882,5 +999,27 @@ mod tests {
         assert!(matches!(icon_named("Finder Is Not Here"), Icon::Symbol(_)));
         assert!(matches!(icon_named("Calculator"), Icon::File(p) if p.ends_with("Calculator.app")));
         assert_eq!(icon_named("creditcard"), Icon::Symbol("creditcard".into()));
+    }
+
+    #[test]
+    fn compact_prompt_fits_budget_and_never_silently_truncates() {
+        let earlier = [
+            (true, "first msg".to_string()),
+            (false, "first reply".to_string()),
+            (true, "second msg".to_string()),
+            (false, "Updated.\n```applescript\nreturn 1\n```\nIt compiles.".to_string()),
+        ];
+        let (inst, body) = prompt_compact("-- Test\nreturn 1", None, &earlier, "add sound", true).unwrap();
+        assert!(!inst.contains("Cards:"), "card addendum omitted when not card-related");
+        assert!(!body.contains("first msg"), "keeps at most last 2 turns");
+        assert!(body.contains("[code omitted]"), "strips fenced blocks from history");
+        assert!(body.contains("return 1"));
+
+        let (card_inst, _) = prompt_compact("-- Test\nreturn 1", None, &[], "add a card chart", true).unwrap();
+        assert!(card_inst.contains("Cards:"), "includes card addendum when asked about cards");
+
+        let huge = "x".repeat(APPLE_BUDGET_CHARS + 500);
+        let err = prompt_compact(&huge, None, &[], "fix it", true).unwrap_err();
+        assert!(err.contains("4,000-token"));
     }
 }
