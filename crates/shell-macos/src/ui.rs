@@ -42,14 +42,15 @@ const ROW_H: f64 = 56.0;
 const RADIUS: f64 = 28.0;
 const TEXT_X: f64 = 61.0;
 const MAX_ROWS: usize = 7;
+const MAX_LIST_H: f64 = ROW_H * MAX_ROWS as f64;
 const LIST_PAD_TOP: f64 = 6.0;
 const LIST_PAD_BOTTOM: f64 = 8.0;
 /// Transparent border of the window around the visible panel, so the panel
 /// can be drawn larger than its resting size while it animates in.
 const MARGIN: f64 = 48.0;
-/// Height of the panel with every row showing. The window is always this tall
+/// Height of the panel with the list viewport filled. The window is always this tall
 /// (plus margins); only the visible surface inside it changes size.
-const MAX_H: f64 = FIELD_H + LIST_PAD_TOP + ROW_H * MAX_ROWS as f64 + LIST_PAD_BOTTOM;
+const MAX_H: f64 = FIELD_H + LIST_PAD_TOP + MAX_LIST_H + LIST_PAD_BOTTOM;
 
 fn env(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_string())
@@ -551,7 +552,13 @@ define_class!(
             // Not under an open action list: its rows would be replaced and
             // Return would land on a history item instead.
             if clipboard::poll() && s.mode.get() == Some(Mode::Clipboard) && s.panel.isVisible() && s.actions.borrow().is_none() {
+                let visible = s.scroll.documentVisibleRect();
+                let browsing = !s.table.rowsInRect(visible).contains(s.selected.get());
                 self.present_inner(false);
+                // A new copy should not pull a manually scrolled list back to the selection.
+                if browsing {
+                    s.table.scrollPoint(visible.origin);
+                }
             }
         }
 
@@ -809,10 +816,10 @@ impl Controller {
 
         let scroll = NSScrollView::initWithFrame(
             NSScrollView::alloc(mtm),
-            NSRect::new(NSPoint::new(0.0, LIST_PAD_BOTTOM), NSSize::new(PANEL_W, ROW_H * MAX_ROWS as f64)),
+            NSRect::new(NSPoint::new(0.0, LIST_PAD_BOTTOM), NSSize::new(PANEL_W, MAX_LIST_H)),
         );
         scroll.setDrawsBackground(false);
-        scroll.setHasVerticalScroller(false);
+        scroll.setAutohidesScrollers(true);
         scroll.setDocumentView(Some(&table));
         content.addSubview(&scroll);
 
@@ -1884,7 +1891,7 @@ impl Controller {
             let title = if filter.is_empty() { "Clipboard history is empty" } else { "No matches" };
             return vec![hint("clip:none", title)];
         }
-        entries.iter().take(MAX_ROWS).map(clip_row).collect()
+        entries.iter().map(clip_row).collect()
     }
 
     fn exclusive_files(&self, term: &str, folders_only: bool) -> Vec<Row> {
@@ -1989,11 +1996,13 @@ impl Controller {
         cache.insert(key.to_string(), hits);
     }
 
-    /// Size the panel for `rows` and draw them.
+    /// Size the viewport for the rows and reload the table.
     fn show_rows(&self) {
         let s = self.ivars();
         let height: f64 = s.rows.borrow().iter().map(Row::height).sum();
         // No borrow is held past this point: the table calls back into the data source.
+        s.scroll.setHasVerticalScroller(height > MAX_LIST_H);
+        let height = height.min(MAX_LIST_H);
         let animate = s.panel.isVisible() && (height - s.shown_height.get()).abs() > 0.5;
         self.layout(height, animate);
         self.reload();
@@ -3144,11 +3153,14 @@ fn script_row(saved: scripts::Saved, argument: &str) -> Row {
 }
 
 fn within_budget(mut rows: Vec<Row>) -> Vec<Row> {
-    let budget = ROW_H * MAX_ROWS as f64;
+    // Clipboard results can overflow the viewport and scroll.
+    if matches!(rows.first().map(|row| &row.kind), Some(Kind::Clip { .. })) {
+        return rows;
+    }
     let mut height = 0.0;
     rows.retain(|row| {
         height += row.height();
-        height <= budget
+        height <= MAX_LIST_H
     });
     rows
 }
@@ -3320,7 +3332,28 @@ fn spring_progress(t: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::zone_offset;
+    use super::{Kind, Row, hint, within_budget, zone_offset};
+
+    #[test]
+    fn only_clipboard_rows_can_extend_past_the_panel_height() {
+        let rows = (0..9)
+            .map(|index| {
+                let id = index.to_string();
+                Row {
+                    id: id.clone(),
+                    title: id.clone(),
+                    subtitle: None,
+                    kind: Kind::Clip { id, pinned: false, image: false, icon_path: None },
+                }
+            })
+            .collect();
+        let rows = within_budget(rows);
+        assert_eq!(rows.len(), 9);
+        assert_eq!(rows.last().map(|row| row.id.as_str()), Some("8"));
+
+        let other_rows = (0..9).map(|_| hint("other", "Other result")).collect();
+        assert_eq!(within_budget(other_rows).len(), 7);
+    }
 
     #[test]
     fn every_zone_is_in_the_system_database() {
