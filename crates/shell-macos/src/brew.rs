@@ -1,5 +1,6 @@
-//! Homebrew: search every formula and cask, ranked by how well it matches and
-//! how many people install it, and install from the panel.
+//! Homebrew: search every formula and cask, browse installed and outdated
+//! packages, manage services and taps, inspect info, and run any brew command
+//! from the panel.
 //!
 //! The catalogue is Homebrew's public JSON (about 50 MB for formulae and
 //! casks, plus 30-day install counts). It is fetched and boiled down to a
@@ -14,20 +15,27 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use launcher_core::brew::{Package, parse_count, parse_index};
+use launcher_core::brew::{Filter, Package, ServiceAction, parse_count, parse_index, valid_spec, valid_tap, valid_token};
 use serde::Deserialize;
 
 /// The index is rebuilt when it is older than this.
 const MAX_AGE: Duration = Duration::from_secs(7 * 86_400);
 const API: &str = "https://formulae.brew.sh/api";
+/// Maximum captured output per job so memory stays bounded.
+const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
 /// The `brew` program, where Homebrew installs it.
 pub fn program() -> Option<PathBuf> {
     ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"].into_iter().map(PathBuf::from).find(|p| p.is_file())
+}
+
+fn prefix() -> Option<PathBuf> {
+    program().and_then(|p| p.parent().and_then(Path::parent).map(Path::to_path_buf))
 }
 
 fn index_path() -> Option<PathBuf> {
@@ -192,20 +200,7 @@ pub fn building() -> bool {
     })
 }
 
-/// Start rebuilding the index if it is missing or over a week old and no
-/// rebuild is running. Returns whether one is running afterwards.
-pub fn refresh_if_stale() -> bool {
-    if building() {
-        return true;
-    }
-    // Called for every presentation of a brew search: keep it to a compare.
-    if SETTLED_UNTIL.get().is_some_and(|until| Instant::now() < until) {
-        return false;
-    }
-    if index_is_fresh() {
-        SETTLED_UNTIL.set(Some(Instant::now() + RECHECK_AFTER));
-        return false;
-    }
+fn spawn_index_build() -> bool {
     let Ok(me) = std::env::current_exe() else { return false };
     match Command::new(me).arg("--brew-index").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
         Ok(child) => {
@@ -220,6 +215,32 @@ pub fn refresh_if_stale() -> bool {
     }
 }
 
+/// Start rebuilding the index if it is missing or over a week old and no
+/// rebuild is running. Returns whether one is running afterwards.
+pub fn refresh_if_stale() -> bool {
+    if building() {
+        return true;
+    }
+    // Called for every presentation of a brew search: keep it to a compare.
+    if SETTLED_UNTIL.get().is_some_and(|until| Instant::now() < until) {
+        return false;
+    }
+    if index_is_fresh() {
+        SETTLED_UNTIL.set(Some(Instant::now() + RECHECK_AFTER));
+        return false;
+    }
+    spawn_index_build()
+}
+
+/// Force a catalogue rebuild (e.g. after `brew update`).
+pub fn force_refresh() -> bool {
+    if building() {
+        return true;
+    }
+    SETTLED_UNTIL.set(None);
+    spawn_index_build()
+}
+
 /// Stop a fetch in progress (the plugin was switched off).
 pub fn cancel_fetch() {
     if let Some(mut child) = BUILDING.take() {
@@ -228,22 +249,74 @@ pub fn cancel_fetch() {
     }
 }
 
-/// The packages, and which of them are installed on this Mac.
+// ---------------------------------------------------------------- local state
+
+/// One formula or cask installed on this Mac, read straight from Cellar / Caskroom.
+#[derive(Clone, Debug)]
+pub struct InstalledPkg {
+    pub token: String,
+    pub cask: bool,
+    pub versions: Vec<String>,
+    pub pinned: bool,
+    pub path: PathBuf,
+}
+
+impl InstalledPkg {
+    pub fn latest_version(&self) -> Option<&str> {
+        self.versions.last().map(String::as_str)
+    }
+}
+
+/// One third-party tap under `<prefix>/Library/Taps`.
+#[derive(Clone, Debug)]
+pub struct Tap {
+    pub name: String,
+    pub path: PathBuf,
+    pub url: String,
+}
+
+/// The packages, and what is installed on this Mac.
 pub struct Catalogue {
     pub packages: Vec<Package>,
     /// The most installed, for an empty search; worked out once.
     pub popular: Vec<usize>,
-    installed: HashSet<(bool, String)>,
+    by_key: HashMap<(bool, String), usize>,
+    pub installed: Vec<InstalledPkg>,
+    installed_map: HashMap<(bool, String), usize>,
+    pub pinned: HashSet<String>,
+    pub taps: Vec<Tap>,
 }
 
 impl Catalogue {
     pub fn installed(&self, p: &Package) -> bool {
-        self.installed.contains(&(p.cask, p.token.clone()))
+        self.installed_map.contains_key(&(p.cask, p.token.clone()))
     }
 
-    /// Look again at what is installed, after an install or removal.
+    pub fn installed_info(&self, cask: bool, token: &str) -> Option<&InstalledPkg> {
+        self.installed_map.get(&(cask, token.to_string())).map(|&i| &self.installed[i])
+    }
+
+    pub fn catalogue_pkg(&self, cask: bool, token: &str) -> Option<&Package> {
+        self.by_key.get(&(cask, token.to_string())).map(|&i| &self.packages[i])
+    }
+
+    pub fn is_pinned(&self, token: &str) -> bool {
+        self.pinned.contains(token)
+    }
+
+    /// `(formulae_count, casks_count)` currently installed.
+    pub fn installed_counts(&self) -> (usize, usize) {
+        let casks = self.installed.iter().filter(|p| p.cask).count();
+        (self.installed.len() - casks, casks)
+    }
+
+    /// Look again at what is installed, pinned, and tapped, after a brew job.
     pub fn rescan(&mut self) {
-        self.installed = installed();
+        let (installed, pinned) = scan_installed();
+        self.installed_map = installed.iter().enumerate().map(|(i, p)| ((p.cask, p.token.clone()), i)).collect();
+        self.installed = installed;
+        self.pinned = pinned;
+        self.taps = scan_taps();
     }
 }
 
@@ -267,84 +340,668 @@ pub fn load() -> Option<Catalogue> {
     if packages.is_empty() {
         return None;
     }
-    let popular = launcher_core::brew::popular(&packages, 16);
-    Some(Catalogue { packages, popular, installed: installed() })
+    let popular = launcher_core::brew::popular(&packages, 50);
+    let by_key = packages.iter().enumerate().map(|(i, p)| ((p.cask, p.token.clone()), i)).collect();
+    let (installed, pinned) = scan_installed();
+    let installed_map = installed.iter().enumerate().map(|(i, p)| ((p.cask, p.token.clone()), i)).collect();
+    let taps = scan_taps();
+    Some(Catalogue { packages, popular, by_key, installed, installed_map, pinned, taps })
 }
 
-/// What is installed: the folder names under Homebrew's Cellar and Caskroom.
-/// Reading two folders is far quicker than asking `brew list`.
-fn installed() -> HashSet<(bool, String)> {
-    let mut set = HashSet::new();
-    let Some(prefix) = program().and_then(|p| p.parent().and_then(Path::parent).map(Path::to_path_buf)) else { return set };
-    for (folder, cask) in [("Cellar", false), ("Caskroom", true)] {
-        if let Ok(entries) = std::fs::read_dir(prefix.join(folder)) {
-            for entry in entries.flatten() {
-                set.insert((cask, entry.file_name().to_string_lossy().into_owned()));
+/// Local installed state even before the remote catalogue has been downloaded.
+pub fn load_local_only() -> Catalogue {
+    let (installed, pinned) = scan_installed();
+    let installed_map = installed.iter().enumerate().map(|(i, p)| ((p.cask, p.token.clone()), i)).collect();
+    let taps = scan_taps();
+    Catalogue {
+        packages: Vec::new(),
+        popular: Vec::new(),
+        by_key: HashMap::new(),
+        installed,
+        installed_map,
+        pinned,
+        taps,
+    }
+}
+
+fn child_versions(dir: &Path) -> Vec<String> {
+    let mut versions = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with('.') {
+                versions.push(name);
             }
         }
     }
-    set
+    versions.sort();
+    versions
 }
 
-// ---------------------------------------------------------------- jobs
+/// What is installed and pinned: reading Cellar, Caskroom, and pinned is ~1 ms
+/// versus ~350 ms for `brew list`.
+fn scan_installed() -> (Vec<InstalledPkg>, HashSet<String>) {
+    let mut list = Vec::new();
+    let mut pinned = HashSet::new();
+    let Some(prefix) = prefix() else { return (list, pinned) };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Verb {
-    Install,
-    Uninstall,
-    Upgrade,
-}
-
-impl Verb {
-    fn argument(self) -> &'static str {
-        match self {
-            Verb::Install => "install",
-            Verb::Uninstall => "uninstall",
-            Verb::Upgrade => "upgrade",
+    if let Ok(entries) = std::fs::read_dir(prefix.join("var/homebrew/pinned")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with('.') {
+                pinned.insert(name);
+            }
         }
     }
 
-    /// "Installing", "Removing", "Upgrading".
-    pub fn doing(self) -> &'static str {
-        match self {
-            Verb::Install => "Installing",
-            Verb::Uninstall => "Removing",
-            Verb::Upgrade => "Upgrading",
+    for (folder, cask) in [("Cellar", false), ("Caskroom", true)] {
+        let base = prefix.join(folder);
+        if let Ok(entries) = std::fs::read_dir(&base) {
+            for entry in entries.flatten() {
+                let token = entry.file_name().to_string_lossy().into_owned();
+                if token.starts_with('.') || !valid_token(&token) {
+                    continue;
+                }
+                let path = entry.path();
+                let versions = child_versions(&path);
+                let is_pinned = !cask && pinned.contains(&token);
+                list.push(InstalledPkg { token, cask, versions, pinned: is_pinned, path });
+            }
+        }
+    }
+    list.sort_by(|a, b| a.token.cmp(&b.token).then_with(|| a.cask.cmp(&b.cask)));
+    (list, pinned)
+}
+
+/// Installed third-party taps under `<prefix>/Library/Taps/<user>/homebrew-<repo>`.
+fn scan_taps() -> Vec<Tap> {
+    let mut taps = Vec::new();
+    let Some(prefix) = prefix() else { return taps };
+    let root = prefix.join("Library/Taps");
+    let Ok(users) = std::fs::read_dir(&root) else { return taps };
+    for user_entry in users.flatten() {
+        let user = user_entry.file_name().to_string_lossy().into_owned();
+        if user.starts_with('.') || !user_entry.path().is_dir() {
+            continue;
+        }
+        let Ok(repos) = std::fs::read_dir(user_entry.path()) else { continue };
+        for repo_entry in repos.flatten() {
+            let dir_name = repo_entry.file_name().to_string_lossy().into_owned();
+            if dir_name.starts_with('.') || !repo_entry.path().is_dir() {
+                continue;
+            }
+            let repo = dir_name.strip_prefix("homebrew-").unwrap_or(&dir_name);
+            let name = format!("{user}/{repo}");
+            if valid_tap(&name) {
+                let url = format!("https://github.com/{user}/{dir_name}");
+                taps.push(Tap { name, path: repo_entry.path(), url });
+            }
+        }
+    }
+    taps.sort_by(|a, b| a.name.cmp(&b.name));
+    taps
+}
+
+// ---------------------------------------------------------------- live CLI queries
+
+#[derive(Clone, Debug)]
+pub struct OutdatedItem {
+    pub name: String,
+    pub cask: bool,
+    pub installed_versions: Vec<String>,
+    pub current_version: String,
+    pub pinned: bool,
+}
+
+#[derive(Deserialize)]
+struct OutdatedJson {
+    #[serde(default)]
+    formulae: Vec<OutdatedEntry>,
+    #[serde(default)]
+    casks: Vec<OutdatedEntry>,
+}
+
+#[derive(Deserialize)]
+struct OutdatedEntry {
+    name: String,
+    #[serde(default)]
+    installed_versions: Vec<String>,
+    #[serde(default)]
+    current_version: String,
+    #[serde(default)]
+    pinned: bool,
+}
+
+fn parse_outdated_json(bytes: &[u8]) -> Result<Vec<OutdatedItem>, String> {
+    let parsed: OutdatedJson = serde_json::from_slice(bytes).map_err(|e| format!("could not read outdated list: {e}"))?;
+    let mut items = Vec::with_capacity(parsed.formulae.len() + parsed.casks.len());
+    for f in parsed.formulae {
+        items.push(OutdatedItem {
+            name: f.name,
+            cask: false,
+            installed_versions: f.installed_versions,
+            current_version: f.current_version,
+            pinned: f.pinned,
+        });
+    }
+    for c in parsed.casks {
+        items.push(OutdatedItem {
+            name: c.name,
+            cask: true,
+            installed_versions: c.installed_versions,
+            current_version: c.current_version,
+            pinned: c.pinned,
+        });
+    }
+    items.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(items)
+}
+
+/// Query `brew outdated --json=v2` on a background thread.
+pub fn fetch_outdated(greedy: bool) -> Receiver<Result<Vec<OutdatedItem>, String>> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let res = (|| {
+            let brew = program().ok_or_else(|| "Homebrew is not installed".to_string())?;
+            let mut cmd = Command::new(brew);
+            cmd.args(["outdated", "--json=v2"]);
+            if greedy {
+                cmd.arg("--greedy");
+            }
+            let out = cmd
+                .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+                .env("HOMEBREW_NO_ENV_HINTS", "1")
+                .env("HOMEBREW_NO_COLOR", "1")
+                .env("NONINTERACTIVE", "1")
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| format!("could not run brew outdated: {e}"))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(if err.is_empty() { "brew outdated failed".to_string() } else { err });
+            }
+            parse_outdated_json(&out.stdout)
+        })();
+        let _ = tx.send(res);
+    });
+    rx
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ServiceItem {
+    pub name: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub file: Option<String>,
+}
+
+impl ServiceItem {
+    pub fn is_running(&self) -> bool {
+        matches!(self.status.as_str(), "started" | "running" | "scheduled")
+    }
+}
+
+fn parse_services_json(bytes: &[u8]) -> Result<Vec<ServiceItem>, String> {
+    let mut items: Vec<ServiceItem> = serde_json::from_slice(bytes).map_err(|e| format!("could not read services: {e}"))?;
+    items.sort_by(|a, b| b.is_running().cmp(&a.is_running()).then_with(|| a.name.cmp(&b.name)));
+    Ok(items)
+}
+
+/// Query `brew services list --json` on a background thread.
+pub fn fetch_services() -> Receiver<Result<Vec<ServiceItem>, String>> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let res = (|| {
+            let brew = program().ok_or_else(|| "Homebrew is not installed".to_string())?;
+            let out = Command::new(brew)
+                .args(["services", "list", "--json"])
+                .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+                .env("HOMEBREW_NO_ENV_HINTS", "1")
+                .env("HOMEBREW_NO_COLOR", "1")
+                .env("NONINTERACTIVE", "1")
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| format!("could not run brew services: {e}"))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(if err.is_empty() { "brew services failed".to_string() } else { err });
+            }
+            parse_services_json(&out.stdout)
+        })();
+        let _ = tx.send(res);
+    });
+    rx
+}
+
+/// Query `brew leaves` on a background thread.
+pub fn fetch_leaves() -> Receiver<Result<Vec<String>, String>> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let res = (|| {
+            let brew = program().ok_or_else(|| "Homebrew is not installed".to_string())?;
+            let out = Command::new(brew)
+                .arg("leaves")
+                .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+                .env("HOMEBREW_NO_ENV_HINTS", "1")
+                .env("HOMEBREW_NO_COLOR", "1")
+                .env("NONINTERACTIVE", "1")
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| format!("could not run brew leaves: {e}"))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(if err.is_empty() { "brew leaves failed".to_string() } else { err });
+            }
+            let leaves: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            Ok(leaves)
+        })();
+        let _ = tx.send(res);
+    });
+    rx
+}
+
+// ---------------------------------------------------------------- jobs & terminal
+
+/// Shell-quote one argument safely for display and Terminal.app execution.
+pub fn shell_quote(arg: &str) -> String {
+    if !arg.is_empty() && arg.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '@' | '+' | ':' | '=')) {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+/// Format a `brew` invocation cleanly for display, clipboard copy, or Terminal.app.
+pub fn format_command(args: &[String]) -> String {
+    let mut parts = Vec::with_capacity(args.len() + 1);
+    parts.push("brew".to_string());
+    for arg in args {
+        parts.push(shell_quote(arg));
+    }
+    parts.join(" ")
+}
+
+/// Open Terminal.app and run the exact `brew` command interactively (for sudo / `.pkg` casks).
+pub fn run_in_terminal(args: &[String]) -> Result<(), String> {
+    let brew = program().ok_or("Homebrew is not installed")?;
+    let mut parts = Vec::with_capacity(args.len() + 1);
+    parts.push(shell_quote(&brew.to_string_lossy()));
+    for arg in args {
+        parts.push(shell_quote(arg));
+    }
+    let shell_cmd = parts.join(" ");
+    let escaped = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!("tell application \"Terminal\"\nactivate\ndo script \"{escaped}\"\nend tell");
+    let status = Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("could not open Terminal: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("Terminal could not run the command".to_string())
+    }
+}
+
+/// Specification for any background `brew` command.
+#[derive(Clone, Debug)]
+pub struct JobSpec {
+    pub args: Vec<String>,
+    pub doing_title: String,
+    pub done_title: String,
+    pub fail_title: String,
+    pub show_output: bool,
+    pub refresh_catalogue: bool,
+    pub no_auto_update: bool,
+    pub invalidates_services: bool,
+    pub invalidates_outdated: bool,
+}
+
+impl JobSpec {
+    pub fn display_command(&self) -> String {
+        format_command(&self.args)
+    }
+
+    pub fn install(spec: &str, title: &str, cask: bool, extra_flags: &[String]) -> Self {
+        let mut args = vec!["install".into()];
+        if cask {
+            args.push("--cask".into());
+        }
+        for flag in extra_flags {
+            if flag.starts_with('-') && !flag.contains(char::is_whitespace) {
+                args.push(flag.clone());
+            }
+        }
+        args.push(spec.into());
+        Self {
+            args,
+            doing_title: format!("Installing {title}…"),
+            done_title: format!("Installed {title}"),
+            fail_title: format!("Could not install {title}"),
+            show_output: false,
+            refresh_catalogue: false,
+            no_auto_update: false,
+            invalidates_services: true,
+            invalidates_outdated: true,
         }
     }
 
-    /// "Installed", "Removed", "Upgraded".
-    pub fn done(self) -> &'static str {
-        match self {
-            Verb::Install => "Installed",
-            Verb::Uninstall => "Removed",
-            Verb::Upgrade => "Upgraded",
+    pub fn uninstall(token: &str, title: &str, cask: bool, zap: bool, force: bool) -> Self {
+        let mut args = vec!["uninstall".into()];
+        if cask {
+            args.push("--cask".into());
+            if zap {
+                args.push("--zap".into());
+            }
+        }
+        if force {
+            args.push("--force".into());
+        }
+        args.push(token.into());
+        let verb_doing = if zap { "Zapping" } else { "Uninstalling" };
+        let verb_done = if zap { "Uninstalled & zapped" } else { "Uninstalled" };
+        Self {
+            args,
+            doing_title: format!("{verb_doing} {title}…"),
+            done_title: format!("{verb_done} {title}"),
+            fail_title: format!("Could not uninstall {title}"),
+            show_output: false,
+            refresh_catalogue: false,
+            no_auto_update: true,
+            invalidates_services: true,
+            invalidates_outdated: true,
         }
     }
 
-    /// "install", "remove", "upgrade".
-    pub fn failed(self) -> &'static str {
-        match self {
-            Verb::Install => "install",
-            Verb::Uninstall => "remove",
-            Verb::Upgrade => "upgrade",
+    pub fn reinstall(token: &str, title: &str, cask: bool) -> Self {
+        let mut args = vec!["reinstall".into()];
+        if cask {
+            args.push("--cask".into());
+        }
+        args.push(token.into());
+        Self {
+            args,
+            doing_title: format!("Reinstalling {title}…"),
+            done_title: format!("Reinstalled {title}"),
+            fail_title: format!("Could not reinstall {title}"),
+            show_output: false,
+            refresh_catalogue: false,
+            no_auto_update: false,
+            invalidates_services: true,
+            invalidates_outdated: true,
+        }
+    }
+
+    pub fn upgrade(token: &str, title: &str, cask: bool, greedy: bool) -> Self {
+        let mut args = vec!["upgrade".into()];
+        if cask {
+            args.push("--cask".into());
+            if greedy {
+                args.push("--greedy".into());
+            }
+        }
+        args.push(token.into());
+        Self {
+            args,
+            doing_title: format!("Upgrading {title}…"),
+            done_title: format!("Upgraded {title}"),
+            fail_title: format!("Could not upgrade {title}"),
+            show_output: false,
+            refresh_catalogue: false,
+            no_auto_update: false,
+            invalidates_services: true,
+            invalidates_outdated: true,
+        }
+    }
+
+    pub fn upgrade_all(filter: Filter, greedy: bool) -> Self {
+        let mut args = vec!["upgrade".into()];
+        match filter {
+            Filter::Cask => args.push("--cask".into()),
+            Filter::Formula => args.push("--formula".into()),
+            Filter::All => {}
+        }
+        if greedy {
+            args.push("--greedy".into());
+        }
+        let what = match filter {
+            Filter::Cask => "all casks",
+            Filter::Formula => "all formulae",
+            Filter::All => "all packages",
+        };
+        Self {
+            args,
+            doing_title: format!("Upgrading {what}…"),
+            done_title: format!("Upgraded {what}"),
+            fail_title: format!("Could not upgrade {what}"),
+            show_output: false,
+            refresh_catalogue: false,
+            no_auto_update: false,
+            invalidates_services: true,
+            invalidates_outdated: true,
+        }
+    }
+
+    pub fn update() -> Self {
+        Self {
+            args: vec!["update".into()],
+            doing_title: "Updating Homebrew…".into(),
+            done_title: "Updated Homebrew".into(),
+            fail_title: "Could not update Homebrew".into(),
+            show_output: false,
+            refresh_catalogue: true,
+            no_auto_update: false,
+            invalidates_services: false,
+            invalidates_outdated: true,
+        }
+    }
+
+    pub fn info(token: &str, title: &str, cask: bool) -> Self {
+        let mut args = vec!["info".into()];
+        if cask {
+            args.push("--cask".into());
+        }
+        args.push(token.into());
+        Self {
+            args,
+            doing_title: format!("Fetching info for {title}…"),
+            done_title: format!("Info · {title}"),
+            fail_title: format!("Could not get info for {title}"),
+            show_output: true,
+            refresh_catalogue: false,
+            no_auto_update: true,
+            invalidates_services: false,
+            invalidates_outdated: false,
+        }
+    }
+
+    pub fn pin(token: &str, title: &str, unpin: bool) -> Self {
+        let verb = if unpin { "unpin" } else { "pin" };
+        Self {
+            args: vec![verb.into(), token.into()],
+            doing_title: format!("{} {title}…", if unpin { "Unpinning" } else { "Pinning" }),
+            done_title: format!("{} {title}", if unpin { "Unpinned" } else { "Pinned" }),
+            fail_title: format!("Could not {verb} {title}"),
+            show_output: false,
+            refresh_catalogue: false,
+            no_auto_update: true,
+            invalidates_services: false,
+            invalidates_outdated: true,
+        }
+    }
+
+    pub fn tap(name: &str, untap: bool) -> Self {
+        let verb = if untap { "untap" } else { "tap" };
+        Self {
+            args: vec![verb.into(), name.into()],
+            doing_title: format!("{} {name}…", if untap { "Untapping" } else { "Tapping" }),
+            done_title: format!("{} {name}", if untap { "Untapped" } else { "Tapped" }),
+            fail_title: format!("Could not {verb} {name}"),
+            show_output: false,
+            refresh_catalogue: false,
+            no_auto_update: true,
+            invalidates_services: false,
+            invalidates_outdated: false,
+        }
+    }
+
+    pub fn service(action: ServiceAction, name: Option<&str>) -> Self {
+        let mut args = vec!["services".into(), action.as_arg().into()];
+        if let Some(name) = name {
+            args.push(name.into());
+        }
+        let target = name.unwrap_or("services");
+        Self {
+            args,
+            doing_title: format!("{} {target}…", action.doing()),
+            done_title: format!("{} {target}", action.done()),
+            fail_title: format!("Could not {} {target}", action.as_arg()),
+            show_output: false,
+            refresh_catalogue: false,
+            no_auto_update: true,
+            invalidates_services: true,
+            invalidates_outdated: false,
+        }
+    }
+
+    pub fn cleanup(token: Option<&str>, dry_run: bool) -> Self {
+        let mut args = vec!["cleanup".into()];
+        if dry_run {
+            args.push("-n".into());
+        }
+        if let Some(t) = token {
+            args.push(t.into());
+        }
+        let target = token.unwrap_or("Homebrew cache");
+        Self {
+            args,
+            doing_title: if dry_run { format!("Previewing cleanup for {target}…") } else { format!("Cleaning up {target}…") },
+            done_title: if dry_run { format!("Cleanup preview · {target}") } else { format!("Cleaned up {target}") },
+            fail_title: format!("Could not clean up {target}"),
+            show_output: dry_run,
+            refresh_catalogue: false,
+            no_auto_update: true,
+            invalidates_services: false,
+            invalidates_outdated: false,
+        }
+    }
+
+    pub fn autoremove(dry_run: bool) -> Self {
+        let mut args = vec!["autoremove".into()];
+        if dry_run {
+            args.push("-n".into());
+        }
+        Self {
+            args,
+            doing_title: if dry_run { "Checking unused dependencies…".into() } else { "Autoremoving unused dependencies…".into() },
+            done_title: if dry_run { "Autoremove preview".into() } else { "Autoremoved unused dependencies".into() },
+            fail_title: "Could not autoremove dependencies".into(),
+            show_output: true,
+            refresh_catalogue: false,
+            no_auto_update: true,
+            invalidates_services: true,
+            invalidates_outdated: true,
+        }
+    }
+
+    pub fn doctor() -> Self {
+        Self {
+            args: vec!["doctor".into()],
+            doing_title: "Running brew doctor…".into(),
+            done_title: "Homebrew doctor".into(),
+            fail_title: "Homebrew doctor found issues".into(),
+            show_output: true,
+            refresh_catalogue: false,
+            no_auto_update: true,
+            invalidates_services: false,
+            invalidates_outdated: false,
+        }
+    }
+
+    pub fn deps(token: &str, title: &str, cask: bool) -> Self {
+        let mut args = vec!["deps".into(), "--tree".into()];
+        if cask {
+            args.push("--cask".into());
+        }
+        args.push(token.into());
+        Self {
+            args,
+            doing_title: format!("Checking dependencies for {title}…"),
+            done_title: format!("Dependencies · {title}"),
+            fail_title: format!("Could not check dependencies for {title}"),
+            show_output: true,
+            refresh_catalogue: false,
+            no_auto_update: true,
+            invalidates_services: false,
+            invalidates_outdated: false,
+        }
+    }
+
+    pub fn uses(token: &str, title: &str) -> Self {
+        Self {
+            args: vec!["uses".into(), "--installed".into(), token.into()],
+            doing_title: format!("Checking dependents of {title}…"),
+            done_title: format!("Installed dependents · {title}"),
+            fail_title: format!("Could not check dependents of {title}"),
+            show_output: true,
+            refresh_catalogue: false,
+            no_auto_update: true,
+            invalidates_services: false,
+            invalidates_outdated: false,
+        }
+    }
+
+    pub fn config() -> Self {
+        Self {
+            args: vec!["config".into()],
+            doing_title: "Reading Homebrew config…".into(),
+            done_title: "Homebrew config".into(),
+            fail_title: "Could not read Homebrew config".into(),
+            show_output: true,
+            refresh_catalogue: false,
+            no_auto_update: true,
+            invalidates_services: false,
+            invalidates_outdated: false,
+        }
+    }
+
+    pub fn passthrough(args: Vec<String>) -> Self {
+        let cmd = format_command(&args);
+        Self {
+            args,
+            doing_title: format!("Running {cmd}…"),
+            done_title: cmd.clone(),
+            fail_title: format!("Failed · {cmd}"),
+            show_output: true,
+            refresh_catalogue: false,
+            no_auto_update: true,
+            invalidates_services: true,
+            invalidates_outdated: true,
         }
     }
 }
 
-/// The shell command a job stands for, to show and to copy.
-pub fn command_line(verb: Verb, token: &str, cask: bool) -> String {
-    format!("brew {}{} {token}", verb.argument(), if cask { " --cask" } else { "" })
-}
-
-/// One `brew install`, `uninstall` or `upgrade`, running in the background.
+/// One `brew` command running in the background.
 /// It is not stopped when the panel closes: a half-finished install is worse
-/// than one that completes unseen.
+/// than one that completes unseen. Users can explicitly cancel it from the panel.
 pub struct Job {
-    pub verb: Verb,
-    pub token: String,
-    pub title: String,
+    pub spec: JobSpec,
     last: Arc<Mutex<String>>,
+    output: Arc<Mutex<String>>,
+    needs_sudo: Arc<AtomicBool>,
+    child_pid: Arc<AtomicU32>,
+    cancelled: Arc<AtomicBool>,
     rx: Receiver<bool>,
 }
 
@@ -352,6 +1009,34 @@ impl Job {
     /// The latest line `brew` printed.
     pub fn last_line(&self) -> String {
         self.last.lock().map(|l| l.clone()).unwrap_or_default()
+    }
+
+    /// Full captured output (capped at 64 KB).
+    pub fn output(&self) -> String {
+        self.output.lock().map(|o| o.clone()).unwrap_or_default()
+    }
+
+    /// Whether the failure looked like a sudo / interactive password requirement.
+    pub fn needs_sudo(&self) -> bool {
+        self.needs_sudo.load(Ordering::Relaxed)
+    }
+
+    pub fn was_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    /// Ask the running `brew` process to terminate.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        let pid = self.child_pid.load(Ordering::Relaxed);
+        if pid != 0 {
+            let _ = Command::new("/bin/kill")
+                .args(["-TERM", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
 
     /// `Some(succeeded)` once `brew` has finished.
@@ -369,26 +1054,62 @@ pub fn web_address(url: &str) -> bool {
     (url.starts_with("https://") || url.starts_with("http://")) && !url.contains(char::is_whitespace)
 }
 
-/// Only names Homebrew itself could have given are ever passed to `brew`.
-fn valid_token(token: &str) -> bool {
-    !token.is_empty()
-        && !token.starts_with('-')
-        && token.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@' | '+'))
+fn validate_args(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("no brew command provided".into());
+    }
+    if args.iter().any(|a| a.is_empty() || a.contains('\0')) {
+        return Err("invalid brew argument".into());
+    }
+    // For single-package verbs, sanity check the package/tap operand.
+    match args[0].as_str() {
+        "install" | "uninstall" | "reinstall" | "pin" | "unpin" => {
+            for arg in &args[1..] {
+                if !arg.starts_with('-') && !valid_spec(arg) {
+                    return Err(format!("{arg:?} is not a valid package name"));
+                }
+            }
+        }
+        "tap" | "untap" => {
+            for arg in &args[1..] {
+                if !arg.starts_with('-') && !valid_tap(arg) {
+                    return Err(format!("{arg:?} is not a valid tap (expected user/repo)"));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
-pub fn start(verb: Verb, token: &str, title: &str, cask: bool) -> Result<Job, String> {
-    let brew = program().ok_or("Homebrew is not installed")?;
-    if !valid_token(token) {
-        return Err(format!("{token:?} is not a package name"));
+fn append_bounded(buf: &Arc<Mutex<String>>, line: &str) {
+    if let Ok(mut out) = buf.lock()
+        && out.len() < MAX_OUTPUT_BYTES
+    {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        let remaining = MAX_OUTPUT_BYTES - out.len();
+        if line.len() <= remaining {
+            out.push_str(line);
+        } else {
+            let cut = line.floor_char_boundary(remaining);
+            out.push_str(&line[..cut]);
+        }
     }
+}
+
+pub fn start(spec: JobSpec) -> Result<Job, String> {
+    let brew = program().ok_or("Homebrew is not installed")?;
+    validate_args(&spec.args)?;
+
     let mut command = Command::new(brew);
-    command.arg(verb.argument());
-    if cask {
-        command.arg("--cask");
+    command.args(&spec.args);
+    if spec.no_auto_update {
+        command.env("HOMEBREW_NO_AUTO_UPDATE", "1");
     }
     // No terminal: a step that would ask for a password fails instead of hanging.
     let mut child = command
-        .arg(token)
         .env("NONINTERACTIVE", "1")
         .env("HOMEBREW_NO_ENV_HINTS", "1")
         .env("HOMEBREW_NO_COLOR", "1")
@@ -397,48 +1118,75 @@ pub fn start(verb: Verb, token: &str, title: &str, cask: bool) -> Result<Job, St
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("could not run brew: {e}"))?;
+
+    let child_pid = Arc::new(AtomicU32::new(child.id()));
     let last = Arc::new(Mutex::new(String::new()));
+    let output = Arc::new(Mutex::new(String::new()));
+    let needs_sudo = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::new(AtomicBool::new(false));
     let (tx, rx) = channel();
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-    let note = |last: &Arc<Mutex<String>>, line: String| {
-        let line = line.trim().trim_start_matches("==> ").to_string();
-        if !line.is_empty() {
-            if let Ok(mut slot) = last.lock() {
-                *slot = line;
-            }
+
+    let note = |last: &Arc<Mutex<String>>, line: &str| {
+        let cleaned = line.trim().trim_start_matches("==> ").to_string();
+        if !cleaned.is_empty()
+            && let Ok(mut slot) = last.lock()
+        {
+            *slot = cleaned;
         }
     };
+
     // Errors are what matter when it fails, so stderr is kept apart and wins.
     let errors = Arc::new(Mutex::new(String::new()));
     if let Some(stderr) = stderr {
         let errors = errors.clone();
+        let output = output.clone();
+        let needs_sudo = needs_sudo.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if line.trim_start().starts_with("Error") || line.trim_start().starts_with("sudo") {
-                    note(&errors, line);
+                append_bounded(&output, &line);
+                let lower = line.to_ascii_lowercase();
+                if lower.contains("sudo:")
+                    || lower.contains("a password is required")
+                    || lower.contains("terminal is required")
+                    || lower.contains("noninteractive")
+                {
+                    needs_sudo.store(true, Ordering::Relaxed);
+                }
+                if line.trim_start().starts_with("Error")
+                    || line.trim_start().starts_with("Warning")
+                    || line.trim_start().starts_with("sudo")
+                {
+                    note(&errors, &line);
                 }
             }
         });
     }
+
     let for_thread = last.clone();
+    let out_thread = output.clone();
+    let pid_thread = child_pid.clone();
     std::thread::spawn(move || {
         if let Some(stdout) = stdout {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                note(&for_thread, line);
+                append_bounded(&out_thread, &line);
+                note(&for_thread, &line);
             }
         }
         let ok = child.wait().is_ok_and(|status| status.success());
+        pid_thread.store(0, Ordering::Relaxed);
         if !ok {
             let error = errors.lock().map(|e| e.clone()).unwrap_or_default();
-            if !error.is_empty() {
-                if let Ok(mut slot) = for_thread.lock() {
-                    *slot = error;
-                }
+            if !error.is_empty()
+                && let Ok(mut slot) = for_thread.lock()
+            {
+                *slot = error;
             }
         }
         let _ = tx.send(ok);
     });
-    Ok(Job { verb, token: token.to_string(), title: title.to_string(), last, rx })
+
+    Ok(Job { spec, last, output, needs_sudo, child_pid, cancelled, rx })
 }
 
 #[cfg(test)]
@@ -455,19 +1203,44 @@ mod tests {
     }
 
     #[test]
-    fn only_package_names_reach_brew() {
-        for ok in ["ripgrep", "node@20", "visual-studio-code", "gtk+3", "python@3.13"] {
-            assert!(valid_token(ok), "{ok}");
+    fn only_package_names_and_taps_pass_validation() {
+        for ok in ["ripgrep", "node@20", "visual-studio-code", "gtk+3", "python@3.13", "blackkspydo/tap/rusty-spotlight"] {
+            assert!(valid_spec(ok), "{ok}");
         }
         for bad in ["", "--force", "-v", "a b", "x;rm -rf /", "$(id)", "a/b"] {
-            assert!(!valid_token(bad), "{bad}");
+            assert!(!valid_spec(bad), "{bad}");
         }
         assert!(web_address("https://git-scm.com") && web_address("http://x.test/a"));
         for bad in ["file:///etc/passwd", "javascript:alert(1)", "", "https://a b", "ssh://host"] {
             assert!(!web_address(bad), "{bad}");
         }
-        assert_eq!(command_line(Verb::Install, "iterm2", true), "brew install --cask iterm2");
-        assert_eq!(command_line(Verb::Upgrade, "git", false), "brew upgrade git");
+        assert_eq!(JobSpec::install("iterm2", "iTerm2", true, &[]).display_command(), "brew install --cask iterm2");
+        assert_eq!(JobSpec::uninstall("slack", "Slack", true, true, false).display_command(), "brew uninstall --cask --zap slack");
+        assert_eq!(JobSpec::upgrade("git", "git", false, false).display_command(), "brew upgrade git");
+        assert_eq!(JobSpec::service(ServiceAction::Restart, Some("postgresql@17")).display_command(), "brew services restart postgresql@17");
+    }
+
+    #[test]
+    fn shell_quoting_escapes_unsafe_characters() {
+        assert_eq!(shell_quote("ripgrep"), "ripgrep");
+        assert_eq!(shell_quote("a b"), "'a b'");
+        assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn parses_outdated_and_services_json() {
+        let outdated = br#"{"formulae":[{"name":"git","installed_versions":["2.49"],"current_version":"2.50","pinned":false}],"casks":[{"name":"iterm2","installed_versions":["3.5.0"],"current_version":"3.5.1","pinned":false}]}"#;
+        let items = parse_outdated_json(outdated).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!((items[0].name.as_str(), items[0].cask), ("git", false));
+        assert_eq!((items[1].name.as_str(), items[1].cask), ("iterm2", true));
+
+        let services = br#"[{"name":"redis","status":"none","user":null,"file":null},{"name":"postgresql@17","status":"started","user":"spydo","file":"/opt/homebrew/opt/postgresql@17/plist"}]"#;
+        let list = parse_services_json(services).unwrap();
+        assert_eq!(list[0].name, "postgresql@17");
+        assert!(list[0].is_running());
+        assert_eq!(list[1].name, "redis");
+        assert!(!list[1].is_running());
     }
 
     #[test]

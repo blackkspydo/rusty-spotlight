@@ -161,7 +161,7 @@ static ALL: &[Entry] = &[
         meta: Meta {
             id: "brew",
             name: "Homebrew",
-            blurb: "“brew ripgrep” finds formulae and casks, most relevant and most installed first, and installs them. Fetches the catalogue once a week.",
+            blurb: "Search, install, upgrade, and uninstall formulae and casks, check outdated packages, manage services and taps, or run brew commands directly.",
             default_on: false,
         },
         make: None,

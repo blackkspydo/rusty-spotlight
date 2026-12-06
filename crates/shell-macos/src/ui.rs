@@ -266,6 +266,33 @@ define_class!(
 
 // ---------------------------------------------------------------- controller
 
+/// What Return does on a Homebrew package row.
+#[derive(Clone)]
+enum BrewIntent {
+    /// Default search or `brew list`: installs when absent, opens Actions when installed.
+    Default,
+    Install(Vec<String>),
+    Uninstall { zap: bool, force: bool },
+    Reinstall,
+    Upgrade { greedy: bool },
+    Info,
+    Pin,
+    Unpin,
+    Cleanup { dry_run: bool },
+    Deps,
+    Uses,
+}
+
+/// Extra context for `Kind::BrewRun` so Command-K can offer command-specific actions.
+#[derive(Clone)]
+enum BrewRunExtra {
+    None,
+    Cleanup,
+    Autoremove,
+    Service { name: String, running: bool, plist: Option<String> },
+    Tap { url: String, path: String },
+}
+
 /// What Return does with a presented row.
 #[derive(Clone)]
 enum Kind {
@@ -287,9 +314,27 @@ enum Kind {
     Clip { id: String, pinned: bool, image: bool, icon_path: Option<String> },
     /// A file or folder from Spotlight. Return opens it.
     File { path: String },
-    /// A Homebrew formula or cask. Return installs it, or opens its page
-    /// when it is installed already.
-    Brew { token: String, cask: bool, installed: bool, homepage: String },
+    /// A Homebrew formula or cask.
+    Brew {
+        token: String,
+        cask: bool,
+        installed: bool,
+        pinned: bool,
+        outdated: bool,
+        homepage: String,
+        install_path: Option<String>,
+        intent: BrewIntent,
+    },
+    /// A Homebrew dashboard / subcommand navigation row: fills the query field.
+    BrewNav { fill: String, symbol: &'static str },
+    /// A direct runnable Homebrew command (upgrade all, update, service action, cleanup, doctor, tap, passthrough).
+    BrewRun { spec: brew::JobSpec, action_label: &'static str, symbol: &'static str, extra: BrewRunExtra },
+    /// Status row for a running Homebrew job.
+    BrewJob,
+    /// Status row for a finished Homebrew job.
+    BrewDone { ok: bool, args: Vec<String>, output: String },
+    /// Inline output card for `brew info`, `brew doctor`, `brew deps`, `brew uses`, `brew config`, etc.
+    BrewOutput { title: String, command: String, args: Vec<String>, text: String, height: f64, truncated: bool },
     /// A System Settings pane or section. Return opens it.
     Setting { url: String, icon: String },
     /// A saved script. Return runs it, with `argument` (what was typed
@@ -317,7 +362,11 @@ enum Act {
     DeleteClip(String),
     ClearClips,
     OpenUrl(String),
-    Brew { verb: brew::Verb, token: String, title: String, cask: bool },
+    Brew(brew::JobSpec),
+    BrewTerminal(Vec<String>),
+    BrewCancel,
+    BrewShowOutput,
+    BrewDismissDone,
     DeleteScript(scripts::Saved),
     /// Open Settings directly on this script's editor.
     EditScript(String),
@@ -346,8 +395,28 @@ impl Row {
             Kind::Ask { pending: true, .. } => "",
             Kind::Ask { .. } => "Ask",
             Kind::Notice { .. } | Kind::File { .. } | Kind::Setting { .. } => "Open",
-            Kind::Brew { installed: false, .. } => "Install",
-            Kind::Brew { ref homepage, .. } => if homepage.is_empty() { "" } else { "Open Page" },
+            Kind::Brew { installed, ref intent, .. } => match intent {
+                BrewIntent::Default => if installed { "Actions" } else { "Install" },
+                BrewIntent::Install(_) => "Install",
+                BrewIntent::Uninstall { zap: true, .. } => "Zap",
+                BrewIntent::Uninstall { .. } => "Uninstall",
+                BrewIntent::Reinstall => "Reinstall",
+                BrewIntent::Upgrade { .. } => "Upgrade",
+                BrewIntent::Info => "Info",
+                BrewIntent::Pin => "Pin",
+                BrewIntent::Unpin => "Unpin",
+                BrewIntent::Cleanup { dry_run: true } => "Preview",
+                BrewIntent::Cleanup { .. } => "Cleanup",
+                BrewIntent::Deps => "Deps",
+                BrewIntent::Uses => "Uses",
+            },
+            Kind::BrewNav { .. } => "Open",
+            Kind::BrewRun { action_label, .. } => action_label,
+            Kind::BrewJob => "Actions",
+            Kind::BrewDone { ok: false, .. } => "Terminal",
+            Kind::BrewDone { ref output, .. } if !output.is_empty() => "Output",
+            Kind::BrewDone { .. } => "Dismiss",
+            Kind::BrewOutput { .. } => "Copy",
             Kind::Hint => "",
             Kind::Card { .. } | Kind::Script { saved: scripts::Saved { keep: true, .. }, .. } => "Keep Open",
             Kind::Script { .. } | Kind::Action { .. } => "Run",
@@ -360,7 +429,7 @@ impl Row {
         match &self.kind {
             Kind::Value { note: Some(_), .. } => 94.0,
             Kind::Value { note: None, .. } => 72.0,
-            Kind::Answer { height, .. } => *height,
+            Kind::Answer { height, .. } | Kind::BrewOutput { height, .. } => *height,
             Kind::Card { saved, .. } => cardview::height(&saved.card.as_deref().and_then(cards::get).unwrap_or_default()),
             _ => ROW_H,
         }
@@ -385,6 +454,71 @@ struct FileWant {
     key: String,
     term: String,
     folders_only: bool,
+}
+
+/// Outcome of the most recently finished Homebrew job.
+struct BrewDone {
+    ok: bool,
+    title: String,
+    detail: String,
+    args: Vec<String>,
+    output: String,
+    show_output: bool,
+}
+
+#[derive(Default)]
+enum AsyncBrew<T> {
+    #[default]
+    Idle,
+    Loading(std::sync::mpsc::Receiver<Result<T, String>>),
+    Ready(Result<T, String>),
+}
+
+#[derive(Default)]
+struct BrewState {
+    last_job_line: String,
+    outdated: Option<(bool, AsyncBrew<Vec<brew::OutdatedItem>>)>,
+    services: AsyncBrew<Vec<brew::ServiceItem>>,
+    leaves: AsyncBrew<Vec<String>>,
+}
+
+impl BrewState {
+    fn clear_queries(&mut self) {
+        self.outdated = None;
+        self.services = AsyncBrew::Idle;
+        self.leaves = AsyncBrew::Idle;
+    }
+
+    fn has_pending_query(&self) -> bool {
+        matches!(self.outdated.as_ref().map(|(_, s)| s), Some(AsyncBrew::Loading(_)))
+            || matches!(self.services, AsyncBrew::Loading(_))
+            || matches!(self.leaves, AsyncBrew::Loading(_))
+    }
+
+    /// Poll all in-flight async brew queries; returns true if any arrived.
+    fn poll(&mut self) -> bool {
+        let mut changed = false;
+        if let Some((_, state)) = &mut self.outdated
+            && let AsyncBrew::Loading(rx) = state
+            && let Ok(res) = rx.try_recv()
+        {
+            *state = AsyncBrew::Ready(res);
+            changed = true;
+        }
+        if let AsyncBrew::Loading(rx) = &mut self.services
+            && let Ok(res) = rx.try_recv()
+        {
+            self.services = AsyncBrew::Ready(res);
+            changed = true;
+        }
+        if let AsyncBrew::Loading(rx) = &mut self.leaves
+            && let Ok(res) = rx.try_recv()
+        {
+            self.leaves = AsyncBrew::Ready(res);
+            changed = true;
+        }
+        changed
+    }
 }
 
 pub struct State {
@@ -439,9 +573,10 @@ pub struct State {
     file_timer: RefCell<Option<Retained<NSTimer>>>,
     /// Homebrew's catalogue, held only while the panel shows a brew search.
     brew_data: RefCell<Option<brew::Catalogue>>,
-    /// An install, removal or upgrade in progress, and how the last one ended.
+    /// A brew command in progress, how the last one ended, and cached live queries.
     brew_job: RefCell<Option<brew::Job>>,
-    brew_done: RefCell<Option<(bool, String, String)>>,
+    brew_done: RefCell<Option<BrewDone>>,
+    brew_state: RefCell<BrewState>,
     brew_timer: RefCell<Option<Retained<NSTimer>>>,
     card_timer: RefCell<Option<Retained<NSTimer>>>,
     /// System Settings panes and sections, once read; and the read in progress.
@@ -519,7 +654,7 @@ define_class!(
             // A result card is its own highlight; it gets no selection fill.
             let card = matches!(
                 self.ivars().rows.borrow().get(row as usize).map(|r| &r.kind),
-                Some(Kind::Value { .. } | Kind::Answer { .. } | Kind::Card { .. })
+                Some(Kind::Value { .. } | Kind::Answer { .. } | Kind::Card { .. } | Kind::BrewOutput { .. })
             );
             view.ivars().card.set(card);
             Some(Retained::into_super(view))
@@ -889,6 +1024,7 @@ impl Controller {
             brew_data: RefCell::new(None),
             brew_job: RefCell::new(None),
             brew_done: RefCell::new(None),
+            brew_state: RefCell::new(BrewState::default()),
             brew_timer: RefCell::new(None),
             card_timer: RefCell::new(None),
             sys_settings: RefCell::new(None),
@@ -1153,8 +1289,9 @@ impl Controller {
         if self.showing_brew() {
             s.brew_done.borrow_mut().take();
         }
-        // The catalogue is only held while a brew search is open.
+        // The catalogue and live brew query caches are only held while open.
         s.brew_data.borrow_mut().take();
+        s.brew_state.borrow_mut().clear_queries();
         // File results are for this showing only: files appear, move and go.
         s.file_cache.borrow_mut().clear();
         s.mode.set(None);
@@ -1370,6 +1507,7 @@ impl Controller {
             // left to finish, since half an install is worse.
             s.brew_data.borrow_mut().take();
             s.brew_done.borrow_mut().take();
+            s.brew_state.borrow_mut().clear_queries();
             brew::cancel_fetch();
         }
         if !s.plugins.borrow().on("scripts") {
@@ -1508,18 +1646,21 @@ impl Controller {
         let rows = within_budget(self.with_card(rows));
         let len = rows.len();
         *s.rows.borrow_mut() = rows;
-        if let Some((previous, id)) = kept {
-            let index = s.rows.borrow().iter().position(|row| row.id == id).unwrap_or(previous);
+        if let Some((previous, id)) = kept.as_ref() {
+            let index = s.rows.borrow().iter().position(|row| row.id == *id).unwrap_or(*previous);
             s.selected.set(if len == 0 { 0 } else { index.min(len - 1) });
         } else {
             s.selected.set(0);
         }
-        // A line of explanation above results (a brew job's progress) is not
-        // what Return should land on.
-        {
+        // A line of explanation above results (a brew job's progress or banner)
+        // is not what Return should land on by default, though the user can
+        // arrow up to select it.
+        let kept_status = kept.as_ref().is_some_and(|(_, id)| id == "brew:job" || id == "brew:done");
+        if !kept_status {
             let rows = s.rows.borrow();
-            if rows.get(s.selected.get()).is_some_and(|r| matches!(r.kind, Kind::Hint)) {
-                if let Some(first) = rows.iter().position(|r| !matches!(r.kind, Kind::Hint)) {
+            let is_banner = |r: &Row| matches!(r.kind, Kind::Hint | Kind::BrewJob | Kind::BrewDone { .. });
+            if rows.get(s.selected.get()).is_some_and(is_banner) {
+                if let Some(first) = rows.iter().position(|r| !is_banner(r)) {
                     s.selected.set(first);
                 }
             }
@@ -1708,19 +1849,329 @@ impl Controller {
 
     // ------------------------------------------------------------ homebrew
 
-    /// The rows of a brew search: what a job is doing or how it ended, then
-    /// the packages, best match and most installed first.
+    /// Fill the search field with a Homebrew subcommand (respecting Mode::Brew) and re-present.
+    fn fill_brew_query(&self, fill: &str) {
+        let s = self.ivars();
+        let text = if s.mode.get() == Some(Mode::Brew) { fill.to_string() } else { format!("brew {fill}") };
+        s.field.setStringValue(&ns(&text));
+        if let Some(editor) = s.field.currentEditor() {
+            editor.setSelectedRange(objc2_foundation::NSRange::new(ns(&text).length(), 0));
+        }
+        *s.query.borrow_mut() = text;
+        self.present();
+    }
+
+    /// Build a row for a catalogue package.
+    fn brew_pkg_row(
+        p: &launcher_core::brew::Package,
+        data: &brew::Catalogue,
+        intent: BrewIntent,
+        outdated_info: Option<&brew::OutdatedItem>,
+    ) -> Row {
+        let inst = data.installed_info(p.cask, &p.token);
+        let installed = inst.is_some();
+        let pinned = inst.is_some_and(|i| i.pinned);
+        let install_path = inst.map(|i| i.path.to_string_lossy().into_owned());
+        let mut facts = Vec::new();
+        if let Some(out) = outdated_info {
+            let from = out.installed_versions.last().map(String::as_str).unwrap_or("?");
+            facts.push(format!("{from} → {}", out.current_version));
+        } else if let Some(i) = inst {
+            match i.latest_version() {
+                Some(v) => facts.push(format!("Installed {v}")),
+                None => facts.push("Installed".to_string()),
+            }
+        }
+        if pinned {
+            facts.push("Pinned".to_string());
+        }
+        if !p.name.is_empty() {
+            facts.push(p.token.clone());
+        }
+        facts.push((if p.cask { "Cask" } else { "Formula" }).to_string());
+        if p.installs > 0 && outdated_info.is_none() {
+            facts.push(format!("{}/mo", launcher_core::brew::short_count(p.installs)));
+        }
+        let subtitle = if p.desc.is_empty() {
+            facts.join(" · ")
+        } else if installed || outdated_info.is_some() {
+            format!("{} · {}", facts.join(" · "), p.desc)
+        } else {
+            format!("{} · {}", p.desc, facts.join(" · "))
+        };
+        Row {
+            id: format!("brew:{}:{}", if p.cask { 'c' } else { 'f' }, p.token),
+            title: p.title().to_string(),
+            subtitle: Some(subtitle),
+            kind: Kind::Brew {
+                token: p.token.clone(),
+                cask: p.cask,
+                installed,
+                pinned,
+                outdated: outdated_info.is_some(),
+                homepage: p.homepage.clone(),
+                install_path,
+                intent,
+            },
+        }
+    }
+
+    /// Build a row for an installed package (works for both official and third-party tap packages).
+    fn brew_installed_row(
+        inst: &brew::InstalledPkg,
+        data: &brew::Catalogue,
+        intent: BrewIntent,
+        outdated_info: Option<&brew::OutdatedItem>,
+    ) -> Row {
+        if let Some(pkg) = data.catalogue_pkg(inst.cask, &inst.token) {
+            return Self::brew_pkg_row(pkg, data, intent, outdated_info);
+        }
+        let mut facts = Vec::new();
+        if let Some(out) = outdated_info {
+            let from = out.installed_versions.last().map(String::as_str).unwrap_or("?");
+            facts.push(format!("{from} → {}", out.current_version));
+        } else if let Some(v) = inst.latest_version() {
+            facts.push(format!("Installed {v}"));
+        } else {
+            facts.push("Installed".to_string());
+        }
+        if inst.pinned {
+            facts.push("Pinned".to_string());
+        }
+        facts.push((if inst.cask { "Cask" } else { "Formula" }).to_string());
+        facts.push("Tap".to_string());
+        Row {
+            id: format!("brew:{}:{}", if inst.cask { 'c' } else { 'f' }, inst.token),
+            title: inst.token.clone(),
+            subtitle: Some(facts.join(" · ")),
+            kind: Kind::Brew {
+                token: inst.token.clone(),
+                cask: inst.cask,
+                installed: true,
+                pinned: inst.pinned,
+                outdated: outdated_info.is_some(),
+                homepage: String::new(),
+                install_path: Some(inst.path.to_string_lossy().into_owned()),
+                intent,
+            },
+        }
+    }
+
+    /// Convert a discoverable Homebrew subcommand hint into a runnable or navigable row.
+    fn brew_hint_row(&self, h: &launcher_core::brew::CommandHint, data: &brew::Catalogue) -> Row {
+        use launcher_core::brew::Filter;
+        let id = format!("brew:cmd:{}", h.name);
+        match h.name {
+            "list" => {
+                let (formulae, casks) = data.installed_counts();
+                let sub = if formulae + casks > 0 {
+                    format!("{formulae} formulae · {casks} casks installed — browse, upgrade, or uninstall")
+                } else {
+                    h.subtitle.to_string()
+                };
+                Row { id, title: h.title.into(), subtitle: Some(sub), kind: Kind::BrewNav { fill: h.fill.into(), symbol: h.symbol } }
+            }
+            "outdated" => {
+                let sub = match self.ivars().brew_state.borrow().outdated.as_ref() {
+                    Some((_, AsyncBrew::Ready(Ok(items)))) if items.is_empty() => "Everything is up to date".to_string(),
+                    Some((_, AsyncBrew::Ready(Ok(items)))) => format!("{} updates available", items.len()),
+                    _ => h.subtitle.to_string(),
+                };
+                Row { id, title: h.title.into(), subtitle: Some(sub), kind: Kind::BrewNav { fill: h.fill.into(), symbol: h.symbol } }
+            }
+            "tap" => {
+                let sub = if data.taps.is_empty() {
+                    h.subtitle.to_string()
+                } else {
+                    format!("{} third-party taps — list, add, or remove", data.taps.len())
+                };
+                Row { id, title: h.title.into(), subtitle: Some(sub), kind: Kind::BrewNav { fill: h.fill.into(), symbol: h.symbol } }
+            }
+            "upgrade" => Row {
+                id,
+                title: h.title.into(),
+                subtitle: Some(h.subtitle.into()),
+                kind: Kind::BrewRun {
+                    spec: brew::JobSpec::upgrade_all(Filter::All, false),
+                    action_label: "Upgrade",
+                    symbol: h.symbol,
+                    extra: BrewRunExtra::None,
+                },
+            },
+            "update" => Row {
+                id,
+                title: h.title.into(),
+                subtitle: Some(h.subtitle.into()),
+                kind: Kind::BrewRun {
+                    spec: brew::JobSpec::update(),
+                    action_label: "Update",
+                    symbol: h.symbol,
+                    extra: BrewRunExtra::None,
+                },
+            },
+            "cleanup" => Row {
+                id,
+                title: h.title.into(),
+                subtitle: Some(h.subtitle.into()),
+                kind: Kind::BrewRun {
+                    spec: brew::JobSpec::cleanup(None, false),
+                    action_label: "Cleanup",
+                    symbol: h.symbol,
+                    extra: BrewRunExtra::Cleanup,
+                },
+            },
+            "autoremove" => Row {
+                id,
+                title: h.title.into(),
+                subtitle: Some(h.subtitle.into()),
+                kind: Kind::BrewRun {
+                    spec: brew::JobSpec::autoremove(false),
+                    action_label: "Remove",
+                    symbol: h.symbol,
+                    extra: BrewRunExtra::Autoremove,
+                },
+            },
+            "doctor" => Row {
+                id,
+                title: h.title.into(),
+                subtitle: Some(h.subtitle.into()),
+                kind: Kind::BrewRun {
+                    spec: brew::JobSpec::doctor(),
+                    action_label: "Run",
+                    symbol: h.symbol,
+                    extra: BrewRunExtra::None,
+                },
+            },
+            "config" => Row {
+                id,
+                title: h.title.into(),
+                subtitle: Some(h.subtitle.into()),
+                kind: Kind::BrewRun {
+                    spec: brew::JobSpec::config(),
+                    action_label: "Show",
+                    symbol: h.symbol,
+                    extra: BrewRunExtra::None,
+                },
+            },
+            _ => Row {
+                id,
+                title: h.title.into(),
+                subtitle: Some(h.subtitle.into()),
+                kind: Kind::BrewNav { fill: h.fill.into(), symbol: h.symbol },
+            },
+        }
+    }
+
+    /// Filter and rank installed packages (including custom taps) for a query.
+    fn brew_matching_installed<'a>(
+        data: &'a brew::Catalogue,
+        query: &str,
+        filter: launcher_core::brew::Filter,
+        only_pinned: Option<bool>,
+    ) -> Vec<&'a brew::InstalledPkg> {
+        let mut matches: Vec<(f64, &'a brew::InstalledPkg)> = data
+            .installed
+            .iter()
+            .filter(|i| filter.matches(i.cask))
+            .filter(|i| only_pinned.is_none_or(|want| i.pinned == want))
+            .filter_map(|i| {
+                if query.trim().is_empty() {
+                    return Some((0.0, i));
+                }
+                let (name, desc) = data
+                    .catalogue_pkg(i.cask, &i.token)
+                    .map(|p| (p.name.as_str(), p.desc.as_str()))
+                    .unwrap_or(("", ""));
+                launcher_core::brew::score_text(query, &i.token, name, desc).map(|score| (score, i))
+            })
+            .collect();
+        if !query.trim().is_empty() {
+            matches.sort_by(|a, b| {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.1.token.len().cmp(&b.1.token.len()))
+                    .then_with(|| a.1.token.cmp(&b.1.token))
+            });
+        }
+        matches.into_iter().map(|(_, i)| i).collect()
+    }
+
+    fn brew_ensure_outdated(&self, greedy: bool) {
+        let need_start = {
+            let state = self.ivars().brew_state.borrow();
+            !matches!(state.outdated.as_ref(), Some((g, _)) if *g == greedy)
+        };
+        if need_start {
+            self.ivars().brew_state.borrow_mut().outdated = Some((greedy, AsyncBrew::Loading(brew::fetch_outdated(greedy))));
+            self.arm_brew_timer();
+        }
+    }
+
+    fn brew_ensure_services(&self) {
+        let need_start = matches!(self.ivars().brew_state.borrow().services, AsyncBrew::Idle);
+        if need_start {
+            self.ivars().brew_state.borrow_mut().services = AsyncBrew::Loading(brew::fetch_services());
+            self.arm_brew_timer();
+        }
+    }
+
+    fn brew_ensure_leaves(&self) {
+        let need_start = matches!(self.ivars().brew_state.borrow().leaves, AsyncBrew::Idle);
+        if need_start {
+            self.ivars().brew_state.borrow_mut().leaves = AsyncBrew::Loading(brew::fetch_leaves());
+            self.arm_brew_timer();
+        }
+    }
+
+    /// The rows of any `brew` query: live job status / output card, then
+    /// command results or scrollable package matches.
     fn brew_rows(&self, term: &str) -> Vec<Row> {
+        use launcher_core::brew::{COMMAND_HINTS, Command, Filter, ServiceAction, matching_commands, parse_command, search_filtered, valid_spec, valid_tap};
+        const SEARCH_LIMIT: usize = 50;
+
         let s = self.ivars();
         if brew::program().is_none() {
             return vec![Row { id: "brew:none".into(), title: "Homebrew is not installed".into(), subtitle: Some("See brew.sh to install it".into()), kind: Kind::Hint }];
         }
         let mut rows = Vec::new();
         if let Some(job) = s.brew_job.borrow().as_ref() {
-            rows.push(Row { id: "brew:job".into(), title: format!("{} {}…", job.verb.doing(), job.title), subtitle: Some(job.last_line()).filter(|l| !l.is_empty()), kind: Kind::Hint });
-        } else if let Some((_, title, detail)) = s.brew_done.borrow().as_ref() {
-            rows.push(Row { id: "brew:done".into(), title: title.clone(), subtitle: Some(detail.clone()).filter(|d| !d.is_empty()), kind: Kind::Hint });
+            let line = job.last_line();
+            let sub = if line.is_empty() {
+                format!("{} · press ↑ then Return to cancel", job.spec.display_command())
+            } else {
+                line
+            };
+            rows.push(Row { id: "brew:job".into(), title: job.spec.doing_title.clone(), subtitle: Some(sub), kind: Kind::BrewJob });
+        } else if let Some(done) = s.brew_done.borrow().as_ref() {
+            if done.show_output && !done.output.is_empty() {
+                let (height, truncated) = self.brew_output_height(&done.output);
+                rows.push(Row {
+                    id: "brew:output".into(),
+                    title: done.title.clone(),
+                    subtitle: None,
+                    kind: Kind::BrewOutput {
+                        title: done.title.clone(),
+                        command: brew::format_command(&done.args),
+                        args: done.args.clone(),
+                        text: done.output.clone(),
+                        height,
+                        truncated,
+                    },
+                });
+            } else {
+                rows.push(Row {
+                    id: "brew:done".into(),
+                    title: done.title.clone(),
+                    subtitle: Some(done.detail.clone()).filter(|d| !d.is_empty()),
+                    kind: Kind::BrewDone {
+                        ok: done.ok,
+                        args: done.args.clone(),
+                        output: done.output.clone(),
+                    },
+                });
+            }
         }
+
         // Reading the catalogue takes about 10 ms: never before the panel is
         // on screen. `after_show` presents again once it is.
         if s.brew_data.borrow().is_none() && !s.panel.isVisible() {
@@ -1729,51 +2180,706 @@ impl Controller {
         if s.brew_data.borrow().is_none() {
             *s.brew_data.borrow_mut() = brew::load();
         }
-        // A missing index is fetched now; an old one is refreshed behind this search.
         let fetching = brew::refresh_if_stale();
         if fetching {
             self.arm_brew_timer();
         }
-        let data = s.brew_data.borrow();
-        let Some(data) = data.as_ref() else {
-            let (title, detail) = if fetching {
-                ("Fetching the Homebrew catalogue…", "Once a week; it takes a few seconds")
-            } else {
-                ("The Homebrew catalogue could not be fetched", "Check the connection; it is tried again after a minute")
-            };
-            rows.push(Row { id: "brew:wait".into(), title: title.into(), subtitle: Some(detail.into()), kind: Kind::Hint });
-            return rows;
+
+        let cmd = parse_command(term);
+        let data_ref = s.brew_data.borrow();
+        let fallback_local;
+        let has_catalogue = data_ref.is_some();
+        let data: &brew::Catalogue = match data_ref.as_ref() {
+            Some(c) => c,
+            None => {
+                fallback_local = brew::load_local_only();
+                &fallback_local
+            }
         };
-        let room = MAX_ROWS - rows.len();
-        let found = if term.is_empty() {
-            data.popular.iter().copied().take(room).collect()
-        } else {
-            launcher_core::brew::search(term, &data.packages, room)
+
+        // Snapshot any cached outdated map for enriching package rows.
+        let outdated_map: HashMap<(bool, String), brew::OutdatedItem> = match s.brew_state.borrow().outdated.as_ref() {
+            Some((_, AsyncBrew::Ready(Ok(items)))) => {
+                items.iter().map(|i| ((i.cask, i.name.clone()), i.clone())).collect()
+            }
+            _ => HashMap::new(),
         };
-        if found.is_empty() {
-            rows.push(hint("brew:nothing", "No matching packages"));
-        }
-        for i in found {
-            let p = &data.packages[i];
-            let installed = data.installed(p);
-            let mut facts = Vec::new();
-            if installed {
-                facts.push("Installed".to_string());
+
+        match cmd {
+            Command::Home => {
+                for h in COMMAND_HINTS.iter().filter(|h| h.on_home) {
+                    rows.push(self.brew_hint_row(h, data));
+                }
+                if !has_catalogue {
+                    let (title, detail) = if fetching {
+                        ("Fetching the Homebrew catalogue…", "Once a week; local commands above work right away")
+                    } else {
+                        ("The Homebrew catalogue could not be fetched", "Check the connection; local commands above still work")
+                    };
+                    rows.push(Row { id: "brew:wait".into(), title: title.into(), subtitle: Some(detail.into()), kind: Kind::Hint });
+                } else {
+                    for &i in data.popular.iter().take(30) {
+                        let p = &data.packages[i];
+                        let out = outdated_map.get(&(p.cask, p.token.clone()));
+                        rows.push(Self::brew_pkg_row(p, data, BrewIntent::Default, out));
+                    }
+                }
             }
-            if !p.name.is_empty() {
-                facts.push(p.token.clone());
+
+            Command::Search { query, filter } => {
+                // Offer matching brew subcommands at the top when typing a prefix like `unin`, `out`, `serv`.
+                if filter == Filter::All && !query.is_empty() {
+                    for h in matching_commands(&query, 3) {
+                        rows.push(self.brew_hint_row(h, data));
+                    }
+                }
+                // Tap-qualified package typed directly: `brew blackkspydo/tap/rusty-spotlight`
+                if valid_spec(&query) && query.contains('/') {
+                    let cask = filter == Filter::Cask;
+                    let spec = brew::JobSpec::install(&query, &query, cask, &[]);
+                    let sub = spec.display_command();
+                    rows.push(Row {
+                        id: format!("brew:tap-install:{query}"),
+                        title: format!("Install {query}"),
+                        subtitle: Some(sub),
+                        kind: Kind::BrewRun { spec, action_label: "Install", symbol: "arrow.down.circle", extra: BrewRunExtra::None },
+                    });
+                }
+
+                let mut seen: HashSet<(bool, String)> = HashSet::new();
+                // Installed packages from third-party taps that aren't in the official JSON catalogue.
+                if !query.is_empty() {
+                    for inst in Self::brew_matching_installed(data, &query, filter, None) {
+                        if data.catalogue_pkg(inst.cask, &inst.token).is_none() {
+                            seen.insert((inst.cask, inst.token.clone()));
+                            let out = outdated_map.get(&(inst.cask, inst.token.clone()));
+                            rows.push(Self::brew_installed_row(inst, data, BrewIntent::Default, out));
+                        }
+                    }
+                }
+
+                if !has_catalogue {
+                    let (title, detail) = if fetching {
+                        ("Fetching the Homebrew catalogue…", "Once a week; it takes a few seconds")
+                    } else {
+                        ("The Homebrew catalogue could not be fetched", "Check the connection; it is tried again after a minute")
+                    };
+                    rows.push(Row { id: "brew:wait".into(), title: title.into(), subtitle: Some(detail.into()), kind: Kind::Hint });
+                } else {
+                    let found: Vec<usize> = if query.is_empty() {
+                        data.popular.iter().copied().filter(|&i| filter.matches(data.packages[i].cask)).take(SEARCH_LIMIT).collect()
+                    } else {
+                        search_filtered(&query, &data.packages, filter, SEARCH_LIMIT)
+                    };
+                    for i in found {
+                        let p = &data.packages[i];
+                        if seen.insert((p.cask, p.token.clone())) {
+                            let out = outdated_map.get(&(p.cask, p.token.clone()));
+                            rows.push(Self::brew_pkg_row(p, data, BrewIntent::Default, out));
+                        }
+                    }
+                    if rows.iter().all(|r| matches!(r.kind, Kind::Hint | Kind::BrewJob | Kind::BrewDone { .. } | Kind::BrewOutput { .. })) {
+                        rows.push(hint("brew:nothing", "No matching packages"));
+                    }
+                }
             }
-            facts.push((if p.cask { "Cask" } else { "Formula" }).to_string());
-            if p.installs > 0 {
-                facts.push(format!("{} installs a month", launcher_core::brew::short_count(p.installs)));
+
+            Command::Install { query, filter, extra_flags } => {
+                if valid_spec(&query) && query.contains('/') {
+                    let cask = filter == Filter::Cask;
+                    let spec = brew::JobSpec::install(&query, &query, cask, &extra_flags);
+                    let sub = spec.display_command();
+                    rows.push(Row {
+                        id: format!("brew:install-spec:{query}"),
+                        title: format!("Install {query}"),
+                        subtitle: Some(sub),
+                        kind: Kind::BrewRun { spec, action_label: "Install", symbol: "arrow.down.circle", extra: BrewRunExtra::None },
+                    });
+                }
+                if !has_catalogue {
+                    if rows.iter().all(|r| matches!(r.kind, Kind::Hint | Kind::BrewJob | Kind::BrewDone { .. } | Kind::BrewOutput { .. })) {
+                        if valid_spec(&query) {
+                            let spec = brew::JobSpec::install(&query, &query, filter == Filter::Cask, &extra_flags);
+                            let sub = spec.display_command();
+                            rows.push(Row {
+                                id: format!("brew:install-direct:{query}"),
+                                title: format!("Install {query}"),
+                                subtitle: Some(sub),
+                                kind: Kind::BrewRun { spec, action_label: "Install", symbol: "arrow.down.circle", extra: BrewRunExtra::None },
+                            });
+                        } else {
+                            rows.push(Row { id: "brew:wait".into(), title: "Fetching the Homebrew catalogue…".into(), subtitle: Some("Type a package name or tap/package to install directly".into()), kind: Kind::Hint });
+                        }
+                    }
+                } else {
+                    let found: Vec<usize> = if query.is_empty() {
+                        data.popular
+                            .iter()
+                            .copied()
+                            .filter(|&i| filter.matches(data.packages[i].cask) && !data.installed(&data.packages[i]))
+                            .take(SEARCH_LIMIT)
+                            .collect()
+                    } else {
+                        search_filtered(&query, &data.packages, filter, SEARCH_LIMIT)
+                    };
+                    // Show uninstalled matches first, then already-installed matches.
+                    for want_installed in [false, true] {
+                        for &i in &found {
+                            let p = &data.packages[i];
+                            if data.installed(p) != want_installed {
+                                continue;
+                            }
+                            let intent = if want_installed { BrewIntent::Default } else { BrewIntent::Install(extra_flags.clone()) };
+                            let out = outdated_map.get(&(p.cask, p.token.clone()));
+                            rows.push(Self::brew_pkg_row(p, data, intent, out));
+                        }
+                    }
+                    if found.is_empty() {
+                        if valid_spec(&query) && !query.contains('/') {
+                            let spec = brew::JobSpec::install(&query, &query, filter == Filter::Cask, &extra_flags);
+                            let sub = spec.display_command();
+                            rows.push(Row {
+                                id: format!("brew:install-direct:{query}"),
+                                title: format!("Install {query}"),
+                                subtitle: Some(format!("{sub} · not in official catalogue")),
+                                kind: Kind::BrewRun { spec, action_label: "Install", symbol: "arrow.down.circle", extra: BrewRunExtra::None },
+                            });
+                        } else if !query.is_empty() && !query.contains('/') {
+                            rows.push(hint("brew:nothing", "No matching packages to install"));
+                        }
+                    }
+                }
             }
-            let subtitle = if p.desc.is_empty() { facts.join(" · ") } else { format!("{} · {}", p.desc, facts.join(" · ")) };
-            rows.push(Row {
-                id: format!("brew:{}:{}", if p.cask { 'c' } else { 'f' }, p.token),
-                title: p.title().to_string(),
-                subtitle: Some(subtitle),
-                kind: Kind::Brew { token: p.token.clone(), cask: p.cask, installed, homepage: p.homepage.clone() },
-            });
+
+            Command::Uninstall { query, filter, zap, force } => {
+                let matched = Self::brew_matching_installed(data, &query, filter, None);
+                if matched.is_empty() {
+                    let msg = if query.is_empty() { "No installed packages found" } else { "No matching installed packages" };
+                    rows.push(hint("brew:nothing", msg));
+                } else {
+                    for inst in matched {
+                        let out = outdated_map.get(&(inst.cask, inst.token.clone()));
+                        rows.push(Self::brew_installed_row(inst, data, BrewIntent::Uninstall { zap, force }, out));
+                    }
+                }
+            }
+
+            Command::Reinstall { query, filter } => {
+                let matched = Self::brew_matching_installed(data, &query, filter, None);
+                if matched.is_empty() {
+                    rows.push(hint("brew:nothing", "No matching installed packages"));
+                } else {
+                    for inst in matched {
+                        let out = outdated_map.get(&(inst.cask, inst.token.clone()));
+                        rows.push(Self::brew_installed_row(inst, data, BrewIntent::Reinstall, out));
+                    }
+                }
+            }
+
+            Command::List { query, filter } => {
+                let matched = Self::brew_matching_installed(data, &query, filter, None);
+                if matched.is_empty() {
+                    let msg = if query.is_empty() { "No installed packages found" } else { "No matching installed packages" };
+                    rows.push(hint("brew:nothing", msg));
+                } else {
+                    for inst in matched {
+                        let out = outdated_map.get(&(inst.cask, inst.token.clone()));
+                        rows.push(Self::brew_installed_row(inst, data, BrewIntent::Default, out));
+                    }
+                }
+            }
+
+            Command::Outdated { query, filter, greedy } => {
+                self.brew_ensure_outdated(greedy);
+                let state = s.brew_state.borrow();
+                match state.outdated.as_ref().map(|(_, st)| st) {
+                    Some(AsyncBrew::Ready(Ok(items))) => {
+                        let filtered: Vec<&brew::OutdatedItem> = items
+                            .iter()
+                            .filter(|i| filter.matches(i.cask))
+                            .filter(|i| {
+                                if query.trim().is_empty() {
+                                    true
+                                } else {
+                                    let (name, desc) = data
+                                        .catalogue_pkg(i.cask, &i.name)
+                                        .map(|p| (p.name.as_str(), p.desc.as_str()))
+                                        .unwrap_or(("", ""));
+                                    launcher_core::brew::score_text(&query, &i.name, name, desc).is_some()
+                                }
+                            })
+                            .collect();
+                        if filtered.is_empty() {
+                            let msg = if query.is_empty() { "Everything is up to date" } else { "No matching outdated packages" };
+                            rows.push(hint("brew:uptodate", msg));
+                        } else {
+                            if query.is_empty() {
+                                let spec = brew::JobSpec::upgrade_all(filter, greedy);
+                                let sub = format!("{} · {} outdated", spec.display_command(), filtered.len());
+                                rows.push(Row {
+                                    id: "brew:upgrade-all".into(),
+                                    title: format!("Upgrade All Outdated ({})", filtered.len()),
+                                    subtitle: Some(sub),
+                                    kind: Kind::BrewRun { spec, action_label: "Upgrade All", symbol: "arrow.up.circle.fill", extra: BrewRunExtra::None },
+                                });
+                            }
+                            for item in filtered {
+                                let intent = BrewIntent::Upgrade { greedy };
+                                if let Some(inst) = data.installed_info(item.cask, &item.name) {
+                                    rows.push(Self::brew_installed_row(inst, data, intent, Some(item)));
+                                } else {
+                                    let from = item.installed_versions.last().map(String::as_str).unwrap_or("?");
+                                    let kind_label = if item.cask { "Cask" } else { "Formula" };
+                                    let pin_note = if item.pinned { " · Pinned" } else { "" };
+                                    rows.push(Row {
+                                        id: format!("brew:out:{}:{}", if item.cask { 'c' } else { 'f' }, item.name),
+                                        title: item.name.clone(),
+                                        subtitle: Some(format!("{from} → {} · {kind_label}{pin_note}", item.current_version)),
+                                        kind: Kind::Brew {
+                                            token: item.name.clone(),
+                                            cask: item.cask,
+                                            installed: true,
+                                            pinned: item.pinned,
+                                            outdated: true,
+                                            homepage: data.catalogue_pkg(item.cask, &item.name).map(|p| p.homepage.clone()).unwrap_or_default(),
+                                            install_path: None,
+                                            intent,
+                                        },
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Some(AsyncBrew::Ready(Err(err))) => {
+                        rows.push(Row { id: "brew:err".into(), title: "Could not check outdated packages".into(), subtitle: Some(err.clone()), kind: Kind::Hint });
+                    }
+                    _ => {
+                        rows.push(Row { id: "brew:wait".into(), title: "Checking outdated packages…".into(), subtitle: Some("Running brew outdated --json=v2".into()), kind: Kind::Hint });
+                    }
+                }
+            }
+
+            Command::Upgrade { query, filter, greedy } => {
+                self.brew_ensure_outdated(greedy);
+                if query.is_empty() {
+                    let spec = brew::JobSpec::upgrade_all(filter, greedy);
+                    let state = s.brew_state.borrow();
+                    let sub = match state.outdated.as_ref().map(|(_, st)| st) {
+                        Some(AsyncBrew::Ready(Ok(items))) => {
+                            let n = items.iter().filter(|i| filter.matches(i.cask)).count();
+                            if n == 0 {
+                                format!("{} · everything looks up to date", spec.display_command())
+                            } else {
+                                format!("{} · {n} outdated", spec.display_command())
+                            }
+                        }
+                        _ => format!("{} · checking outdated packages…", spec.display_command()),
+                    };
+                    rows.push(Row {
+                        id: "brew:upgrade-all".into(),
+                        title: "Upgrade All Packages".into(),
+                        subtitle: Some(sub),
+                        kind: Kind::BrewRun { spec, action_label: "Upgrade All", symbol: "arrow.up.circle.fill", extra: BrewRunExtra::None },
+                    });
+                    if let Some((_, AsyncBrew::Ready(Ok(items)))) = state.outdated.as_ref() {
+                        for item in items.iter().filter(|i| filter.matches(i.cask)) {
+                            let intent = BrewIntent::Upgrade { greedy };
+                            if let Some(inst) = data.installed_info(item.cask, &item.name) {
+                                rows.push(Self::brew_installed_row(inst, data, intent, Some(item)));
+                            }
+                        }
+                    }
+                } else {
+                    let matched = Self::brew_matching_installed(data, &query, filter, None);
+                    if matched.is_empty() {
+                        rows.push(hint("brew:nothing", "No matching installed packages to upgrade"));
+                    } else {
+                        for inst in matched {
+                            let out = outdated_map.get(&(inst.cask, inst.token.clone()));
+                            rows.push(Self::brew_installed_row(inst, data, BrewIntent::Upgrade { greedy }, out));
+                        }
+                    }
+                }
+            }
+
+            Command::Update => {
+                let spec = brew::JobSpec::update();
+                rows.push(Row {
+                    id: "brew:cmd:update".into(),
+                    title: "Update Homebrew".into(),
+                    subtitle: Some("brew update · fetch latest formulae, casks, and refresh catalogue".into()),
+                    kind: Kind::BrewRun { spec, action_label: "Update", symbol: "arrow.triangle.2.circlepath", extra: BrewRunExtra::None },
+                });
+                rows.push(Row {
+                    id: "brew:cmd:outdated".into(),
+                    title: "Check Outdated Packages".into(),
+                    subtitle: Some("brew outdated · see what has updates available".into()),
+                    kind: Kind::BrewNav { fill: "outdated".into(), symbol: "arrow.up.circle" },
+                });
+            }
+
+            Command::Info { query, filter } => {
+                let mut seen: HashSet<(bool, String)> = HashSet::new();
+                for inst in Self::brew_matching_installed(data, &query, filter, None) {
+                    if seen.insert((inst.cask, inst.token.clone())) {
+                        let out = outdated_map.get(&(inst.cask, inst.token.clone()));
+                        rows.push(Self::brew_installed_row(inst, data, BrewIntent::Info, out));
+                    }
+                }
+                if !query.is_empty() && has_catalogue {
+                    for i in search_filtered(&query, &data.packages, filter, SEARCH_LIMIT) {
+                        let p = &data.packages[i];
+                        if seen.insert((p.cask, p.token.clone())) {
+                            let out = outdated_map.get(&(p.cask, p.token.clone()));
+                            rows.push(Self::brew_pkg_row(p, data, BrewIntent::Info, out));
+                        }
+                    }
+                }
+                if seen.is_empty() {
+                    if valid_spec(&query) {
+                        let spec = brew::JobSpec::info(&query, &query, filter == Filter::Cask);
+                        let sub = spec.display_command();
+                        rows.push(Row {
+                            id: format!("brew:info-direct:{query}"),
+                            title: format!("Info for {query}"),
+                            subtitle: Some(sub),
+                            kind: Kind::BrewRun { spec, action_label: "Info", symbol: "info.circle", extra: BrewRunExtra::None },
+                        });
+                    } else {
+                        rows.push(hint("brew:nothing", "Type a package name to inspect its info"));
+                    }
+                }
+            }
+
+            Command::Services { action, query } => {
+                self.brew_ensure_services();
+                if action == Some(ServiceAction::Cleanup) {
+                    let spec = brew::JobSpec::service(ServiceAction::Cleanup, None);
+                    rows.push(Row {
+                        id: "brew:service:cleanup".into(),
+                        title: "Clean up unused Homebrew services".into(),
+                        subtitle: Some(spec.display_command()),
+                        kind: Kind::BrewRun { spec, action_label: "Cleanup", symbol: "sparkles", extra: BrewRunExtra::None },
+                    });
+                }
+                let state = s.brew_state.borrow();
+                match &state.services {
+                    AsyncBrew::Ready(Ok(items)) => {
+                        let filtered: Vec<&brew::ServiceItem> = items
+                            .iter()
+                            .filter(|svc| {
+                                query.trim().is_empty()
+                                    || launcher_core::brew::score_text(&query, &svc.name, "", &svc.status).is_some()
+                            })
+                            .collect();
+                        if filtered.is_empty() {
+                            let msg = if items.is_empty() {
+                                "No Homebrew services installed"
+                            } else {
+                                "No matching Homebrew services"
+                            };
+                            rows.push(Row {
+                                id: "brew:services:none".into(),
+                                title: msg.into(),
+                                subtitle: items.is_empty().then(|| "Install a service formula such as postgresql or redis".into()),
+                                kind: Kind::Hint,
+                            });
+                        } else {
+                            for svc in filtered {
+                                let running = svc.is_running();
+                                let act = action.unwrap_or(if running { ServiceAction::Stop } else { ServiceAction::Start });
+                                let spec = brew::JobSpec::service(act, Some(&svc.name));
+                                let mut parts = vec![format!("Status: {}", if svc.status.is_empty() { "stopped" } else { &svc.status })];
+                                if let Some(user) = &svc.user
+                                    && !user.is_empty()
+                                {
+                                    parts.push(format!("user: {user}"));
+                                }
+                                parts.push(spec.display_command());
+                                let symbol = if running {
+                                    "play.circle.fill"
+                                } else if svc.status == "error" {
+                                    "exclamationmark.circle"
+                                } else {
+                                    "stop.circle"
+                                };
+                                rows.push(Row {
+                                    id: format!("brew:svc:{}", svc.name),
+                                    title: svc.name.clone(),
+                                    subtitle: Some(parts.join(" · ")),
+                                    kind: Kind::BrewRun {
+                                        spec,
+                                        action_label: act.label(),
+                                        symbol,
+                                        extra: BrewRunExtra::Service {
+                                            name: svc.name.clone(),
+                                            running,
+                                            plist: svc.file.clone(),
+                                        },
+                                    },
+                                });
+                            }
+                        }
+                    }
+                    AsyncBrew::Ready(Err(err)) => {
+                        rows.push(Row { id: "brew:err".into(), title: "Could not list Homebrew services".into(), subtitle: Some(err.clone()), kind: Kind::Hint });
+                    }
+                    _ => {
+                        rows.push(Row { id: "brew:wait".into(), title: "Loading Homebrew services…".into(), subtitle: Some("Running brew services list".into()), kind: Kind::Hint });
+                    }
+                }
+            }
+
+            Command::Tap { query } => {
+                let q = query.trim();
+                let already = data.taps.iter().any(|t| t.name.eq_ignore_ascii_case(q));
+                if !q.is_empty() && valid_tap(q) && !already {
+                    let spec = brew::JobSpec::tap(q, false);
+                    let sub = spec.display_command();
+                    rows.push(Row {
+                        id: format!("brew:tap-add:{q}"),
+                        title: format!("Tap {q}"),
+                        subtitle: Some(sub),
+                        kind: Kind::BrewRun { spec, action_label: "Tap", symbol: "plus.circle", extra: BrewRunExtra::None },
+                    });
+                }
+                for tap in &data.taps {
+                    if !q.is_empty() && !tap.name.to_ascii_lowercase().contains(&q.to_ascii_lowercase()) {
+                        continue;
+                    }
+                    let spec = brew::JobSpec::tap(&tap.name, true);
+                    rows.push(Row {
+                        id: format!("brew:tap:{}", tap.name),
+                        title: tap.name.clone(),
+                        subtitle: Some(format!("Installed tap · {}", tap.url)),
+                        kind: Kind::BrewRun {
+                            spec,
+                            action_label: "Untap",
+                            symbol: "tray.and.arrow.down",
+                            extra: BrewRunExtra::Tap {
+                                url: tap.url.clone(),
+                                path: tap.path.to_string_lossy().into_owned(),
+                            },
+                        },
+                    });
+                }
+                if rows.iter().all(|r| matches!(r.kind, Kind::Hint | Kind::BrewJob | Kind::BrewDone { .. } | Kind::BrewOutput { .. })) {
+                    rows.push(Row {
+                        id: "brew:tap:none".into(),
+                        title: "No third-party taps installed".into(),
+                        subtitle: Some("Type “brew tap user/repo” to add one".into()),
+                        kind: Kind::Hint,
+                    });
+                }
+            }
+
+            Command::Untap { query } => {
+                let q = query.trim().to_ascii_lowercase();
+                for tap in &data.taps {
+                    if !q.is_empty() && !tap.name.to_ascii_lowercase().contains(&q) {
+                        continue;
+                    }
+                    let spec = brew::JobSpec::tap(&tap.name, true);
+                    rows.push(Row {
+                        id: format!("brew:untap:{}", tap.name),
+                        title: tap.name.clone(),
+                        subtitle: Some(spec.display_command()),
+                        kind: Kind::BrewRun {
+                            spec,
+                            action_label: "Untap",
+                            symbol: "trash",
+                            extra: BrewRunExtra::Tap {
+                                url: tap.url.clone(),
+                                path: tap.path.to_string_lossy().into_owned(),
+                            },
+                        },
+                    });
+                }
+                if rows.iter().all(|r| matches!(r.kind, Kind::Hint | Kind::BrewJob | Kind::BrewDone { .. } | Kind::BrewOutput { .. })) {
+                    rows.push(hint("brew:nothing", "No matching taps to remove"));
+                }
+            }
+
+            Command::Pin { query } => {
+                let matched = Self::brew_matching_installed(data, &query, Filter::Formula, Some(false));
+                if matched.is_empty() {
+                    rows.push(hint("brew:nothing", "No matching unpinned formulae"));
+                } else {
+                    for inst in matched {
+                        let out = outdated_map.get(&(false, inst.token.clone()));
+                        rows.push(Self::brew_installed_row(inst, data, BrewIntent::Pin, out));
+                    }
+                }
+            }
+
+            Command::Unpin { query } => {
+                let matched = Self::brew_matching_installed(data, &query, Filter::Formula, Some(true));
+                if matched.is_empty() {
+                    rows.push(hint("brew:nothing", "No pinned formulae"));
+                } else {
+                    for inst in matched {
+                        let out = outdated_map.get(&(false, inst.token.clone()));
+                        rows.push(Self::brew_installed_row(inst, data, BrewIntent::Unpin, out));
+                    }
+                }
+            }
+
+            Command::Leaves { query } => {
+                self.brew_ensure_leaves();
+                let state = s.brew_state.borrow();
+                match &state.leaves {
+                    AsyncBrew::Ready(Ok(leaves)) => {
+                        for leaf in leaves {
+                            let short = leaf.rsplit('/').next().unwrap_or(leaf);
+                            let (name, desc) = data
+                                .catalogue_pkg(false, short)
+                                .map(|p| (p.name.as_str(), p.desc.as_str()))
+                                .unwrap_or(("", ""));
+                            if !query.trim().is_empty() && launcher_core::brew::score_text(&query, leaf, name, desc).is_none() {
+                                continue;
+                            }
+                            let out = outdated_map.get(&(false, short.to_string()));
+                            if let Some(inst) = data.installed_info(false, short) {
+                                rows.push(Self::brew_installed_row(inst, data, BrewIntent::Default, out));
+                            } else {
+                                rows.push(Row {
+                                    id: format!("brew:leaf:{leaf}"),
+                                    title: leaf.clone(),
+                                    subtitle: Some("Top-level formula".into()),
+                                    kind: Kind::Brew {
+                                        token: leaf.clone(),
+                                        cask: false,
+                                        installed: true,
+                                        pinned: data.is_pinned(short),
+                                        outdated: out.is_some(),
+                                        homepage: String::new(),
+                                        install_path: None,
+                                        intent: BrewIntent::Default,
+                                    },
+                                });
+                            }
+                        }
+                        if rows.iter().all(|r| matches!(r.kind, Kind::Hint | Kind::BrewJob | Kind::BrewDone { .. } | Kind::BrewOutput { .. })) {
+                            rows.push(hint("brew:nothing", "No matching top-level formulae"));
+                        }
+                    }
+                    AsyncBrew::Ready(Err(err)) => {
+                        rows.push(Row { id: "brew:err".into(), title: "Could not list leaves".into(), subtitle: Some(err.clone()), kind: Kind::Hint });
+                    }
+                    _ => {
+                        rows.push(Row { id: "brew:wait".into(), title: "Loading top-level formulae…".into(), subtitle: Some("Running brew leaves".into()), kind: Kind::Hint });
+                    }
+                }
+            }
+
+            Command::Cleanup { query, dry_run } => {
+                if query.is_empty() {
+                    let spec = brew::JobSpec::cleanup(None, dry_run);
+                    let title = if dry_run { "Preview Homebrew Cleanup (Dry Run)" } else { "Clean Up Homebrew Cache & Old Versions" };
+                    let sub = format!("{} · press ⌘K for dry run or Terminal", spec.display_command());
+                    rows.push(Row {
+                        id: "brew:cleanup:all".into(),
+                        title: title.into(),
+                        subtitle: Some(sub),
+                        kind: Kind::BrewRun {
+                            spec,
+                            action_label: if dry_run { "Preview" } else { "Cleanup" },
+                            symbol: "sparkles",
+                            extra: BrewRunExtra::Cleanup,
+                        },
+                    });
+                } else {
+                    for inst in Self::brew_matching_installed(data, &query, Filter::All, None) {
+                        let out = outdated_map.get(&(inst.cask, inst.token.clone()));
+                        rows.push(Self::brew_installed_row(inst, data, BrewIntent::Cleanup { dry_run }, out));
+                    }
+                    if rows.iter().all(|r| matches!(r.kind, Kind::Hint | Kind::BrewJob | Kind::BrewDone { .. } | Kind::BrewOutput { .. })) {
+                        rows.push(hint("brew:nothing", "No matching installed packages"));
+                    }
+                }
+            }
+
+            Command::Autoremove { dry_run } => {
+                let spec = brew::JobSpec::autoremove(dry_run);
+                let title = if dry_run { "Preview Autoremove (Dry Run)" } else { "Autoremove Unused Dependencies" };
+                let sub = format!("{} · press ⌘K for dry run or Terminal", spec.display_command());
+                rows.push(Row {
+                    id: "brew:autoremove".into(),
+                    title: title.into(),
+                    subtitle: Some(sub),
+                    kind: Kind::BrewRun {
+                        spec,
+                        action_label: if dry_run { "Preview" } else { "Remove" },
+                        symbol: "minus.circle",
+                        extra: BrewRunExtra::Autoremove,
+                    },
+                });
+            }
+
+            Command::Doctor => {
+                let spec = brew::JobSpec::doctor();
+                rows.push(Row {
+                    id: "brew:doctor".into(),
+                    title: "Run Homebrew Doctor".into(),
+                    subtitle: Some("brew doctor · diagnose potential issues with your setup".into()),
+                    kind: Kind::BrewRun { spec, action_label: "Run", symbol: "stethoscope", extra: BrewRunExtra::None },
+                });
+            }
+
+            Command::Deps { query } => {
+                let mut seen: HashSet<(bool, String)> = HashSet::new();
+                for inst in Self::brew_matching_installed(data, &query, Filter::All, None) {
+                    if seen.insert((inst.cask, inst.token.clone())) {
+                        let out = outdated_map.get(&(inst.cask, inst.token.clone()));
+                        rows.push(Self::brew_installed_row(inst, data, BrewIntent::Deps, out));
+                    }
+                }
+                if !query.is_empty() && has_catalogue {
+                    for i in search_filtered(&query, &data.packages, Filter::All, SEARCH_LIMIT) {
+                        let p = &data.packages[i];
+                        if seen.insert((p.cask, p.token.clone())) {
+                            let out = outdated_map.get(&(p.cask, p.token.clone()));
+                            rows.push(Self::brew_pkg_row(p, data, BrewIntent::Deps, out));
+                        }
+                    }
+                }
+                if seen.is_empty() {
+                    rows.push(hint("brew:nothing", "Type a package name to inspect its dependencies"));
+                }
+            }
+
+            Command::Uses { query } => {
+                let matched = Self::brew_matching_installed(data, &query, Filter::Formula, None);
+                if matched.is_empty() {
+                    rows.push(hint("brew:nothing", "No matching installed formulae"));
+                } else {
+                    for inst in matched {
+                        let out = outdated_map.get(&(false, inst.token.clone()));
+                        rows.push(Self::brew_installed_row(inst, data, BrewIntent::Uses, out));
+                    }
+                }
+            }
+
+            Command::Config => {
+                let spec = brew::JobSpec::config();
+                rows.push(Row {
+                    id: "brew:config".into(),
+                    title: "Show Homebrew Configuration".into(),
+                    subtitle: Some("brew config · print system and Homebrew paths & versions".into()),
+                    kind: Kind::BrewRun { spec, action_label: "Show", symbol: "wrench.and.screwdriver", extra: BrewRunExtra::None },
+                });
+            }
+
+            Command::Passthrough { args } => {
+                let spec = brew::JobSpec::passthrough(args);
+                let cmd_str = spec.display_command();
+                rows.push(Row {
+                    id: format!("brew:run:{cmd_str}"),
+                    title: format!("Run “{cmd_str}”"),
+                    subtitle: Some("Return runs here and shows output · ⌘K to run in Terminal".into()),
+                    kind: Kind::BrewRun { spec, action_label: "Run", symbol: "terminal", extra: BrewRunExtra::None },
+                });
+            }
         }
         rows
     }
@@ -1794,59 +2900,154 @@ impl Controller {
         s.panel.isVisible() && s.actions.borrow().is_none() && s.rows.borrow().iter().any(|r| r.id.starts_with("brew:"))
     }
 
-    /// Start an install, removal or upgrade. One at a time.
-    fn start_brew(&self, verb: brew::Verb, token: &str, title: &str, cask: bool) {
+    /// Start any brew command. One job at a time.
+    fn start_brew(&self, spec: brew::JobSpec) {
         let s = self.ivars();
         if s.brew_job.borrow().is_some() {
             return;
         }
         s.brew_done.borrow_mut().take();
-        match brew::start(verb, token, title, cask) {
+        s.brew_state.borrow_mut().last_job_line.clear();
+        let cmd_str = spec.display_command();
+        let fail_title = spec.fail_title.clone();
+        let args = spec.args.clone();
+        match brew::start(spec) {
             Ok(job) => {
-                event_log(&format!("brew: {}", brew::command_line(verb, token, cask)));
+                event_log(&format!("brew: {cmd_str}"));
                 *s.brew_job.borrow_mut() = Some(job);
                 self.arm_brew_timer();
             }
-            Err(e) => *s.brew_done.borrow_mut() = Some((false, format!("Could not {} {title}", verb.failed()), e)),
+            Err(e) => {
+                *s.brew_done.borrow_mut() = Some(BrewDone {
+                    ok: false,
+                    title: fail_title,
+                    detail: e,
+                    args,
+                    output: String::new(),
+                    show_output: false,
+                });
+            }
         }
-        self.present_inner(true);
+        self.present_inner(false);
     }
 
-    /// Called by the brew timer: follow a job's output, note how it ended,
+    /// Called by the brew timer: follow a job's output, finish async queries,
     /// and show the catalogue once it has been fetched.
     fn poll_brew(&self) {
         let s = self.ivars();
         let mut repaint = false;
-        let ended = s.brew_job.borrow().as_ref().and_then(|job| job.finished().map(|ok| (ok, job.verb, job.title.clone(), job.token.clone(), job.last_line())));
-        if let Some((ok, verb, title, token, last)) = ended {
+
+        let ended = s.brew_job.borrow().as_ref().and_then(|job| {
+            job.finished().map(|ok| {
+                (
+                    ok,
+                    job.spec.clone(),
+                    job.last_line(),
+                    job.output(),
+                    job.needs_sudo(),
+                    job.was_cancelled(),
+                )
+            })
+        });
+        if let Some((ok, spec, last, output, needs_sudo, cancelled)) = ended {
             s.brew_job.borrow_mut().take();
-            event_log(&format!("brew: {} {token}: {}", verb.failed(), if ok { "done" } else { "failed" }));
-            let outcome = if ok {
-                (true, format!("{} {title}", verb.done()), String::new())
+            let cmd_str = spec.display_command();
+            event_log(&format!("brew: {cmd_str}: {}", if cancelled { "cancelled" } else if ok { "done" } else { "failed" }));
+
+            let outcome = if cancelled {
+                BrewDone {
+                    ok: false,
+                    title: format!("Cancelled “{cmd_str}”"),
+                    detail: "Stopped by user".into(),
+                    args: spec.args.clone(),
+                    output,
+                    show_output: false,
+                }
+            } else if ok {
+                let show_output = spec.show_output && !output.trim().is_empty();
+                let detail = if !output.trim().is_empty() && !show_output {
+                    "Done · press ↑ then Return to inspect output".into()
+                } else {
+                    String::new()
+                };
+                BrewDone {
+                    ok: true,
+                    title: spec.done_title.clone(),
+                    detail,
+                    args: spec.args.clone(),
+                    output,
+                    show_output,
+                }
             } else {
-                let why = if last.is_empty() { format!("Try “{}” in Terminal", brew::command_line(verb, &token, false)) } else { last };
-                (false, format!("Could not {} {title}", verb.failed()), why)
+                let detail = if needs_sudo {
+                    format!("Password required — press ↑ then Return to run “{cmd_str}” in Terminal")
+                } else if !last.is_empty() {
+                    format!("{last} · press ↑ then Return for Terminal")
+                } else {
+                    format!("Press ↑ then Return to run “{cmd_str}” in Terminal")
+                };
+                BrewDone {
+                    ok: false,
+                    title: spec.fail_title.clone(),
+                    detail,
+                    args: spec.args.clone(),
+                    output,
+                    show_output: spec.show_output && !needs_sudo,
+                }
             };
             *s.brew_done.borrow_mut() = Some(outcome);
+
             if let Some(data) = s.brew_data.borrow_mut().as_mut() {
                 data.rescan();
             }
+            {
+                let mut st = s.brew_state.borrow_mut();
+                st.last_job_line.clear();
+                if spec.invalidates_outdated {
+                    st.outdated = None;
+                }
+                if spec.invalidates_services {
+                    st.services = AsyncBrew::Idle;
+                }
+                st.leaves = AsyncBrew::Idle;
+            }
+            if ok && spec.refresh_catalogue {
+                brew::force_refresh();
+            }
             repaint = true;
-        } else if s.brew_job.borrow().is_some() {
-            repaint = true; // the line brew last printed
+        } else if let Some(job) = s.brew_job.borrow().as_ref() {
+            let line = job.last_line();
+            let mut st = s.brew_state.borrow_mut();
+            if line != st.last_job_line {
+                st.last_job_line = line;
+                repaint = true;
+            }
         }
+
+        if s.brew_state.borrow_mut().poll() {
+            repaint = true;
+        }
+
         let waiting_for_index = s.brew_data.borrow().is_none();
         let building = brew::building();
         if waiting_for_index && !building {
-            repaint = true; // fetched, or failed: either way the row changes
+            repaint = true; // fetched, or failed: either way the rows change
         }
-        if !building && s.brew_job.borrow().is_none() {
-            if let Some(timer) = s.brew_timer.borrow_mut().take() {
-                timer.invalidate();
-            }
+        if !building
+            && s.brew_job.borrow().is_none()
+            && !s.brew_state.borrow().has_pending_query()
+            && let Some(timer) = s.brew_timer.borrow_mut().take()
+        {
+            timer.invalidate();
         }
         if repaint && self.showing_brew() {
+            let visible = s.scroll.documentVisibleRect();
+            let browsing = !s.table.rowsInRect(visible).contains(s.selected.get());
             self.present_inner(false);
+            // Don't yank a manually scrolled list back while a job prints progress.
+            if browsing {
+                s.table.scrollPoint(visible.origin);
+            }
         }
     }
 
@@ -2047,6 +3248,83 @@ impl Controller {
             subtitle: None,
             kind: Kind::Action { act, symbol },
         };
+        // Some Brew rows open their action menu directly on Return, so they
+        // build their full action list without a recursive `Act::Primary`.
+        match &row.kind {
+            Kind::Brew { token, cask, installed: true, pinned, homepage, install_path, intent: BrewIntent::Default, .. } => {
+                let mut list = Vec::new();
+                let mut add = |title: String, act: Act, symbol: &'static str| {
+                    let n = list.len();
+                    list.push(action(n, title, act, symbol));
+                };
+                let upg = brew::JobSpec::upgrade(token, &row.title, *cask, false);
+                let unin = brew::JobSpec::uninstall(token, &row.title, *cask, false, false);
+                add(format!("Upgrade {}", row.title), Act::Brew(upg.clone()), "arrow.up.circle");
+                add(format!("Uninstall {}", row.title), Act::Brew(unin.clone()), "trash");
+                if *cask {
+                    add(
+                        format!("Uninstall & Zap {} (removes prefs)", row.title),
+                        Act::Brew(brew::JobSpec::uninstall(token, &row.title, true, true, false)),
+                        "trash.fill",
+                    );
+                }
+                add(
+                    format!("Reinstall {}", row.title),
+                    Act::Brew(brew::JobSpec::reinstall(token, &row.title, *cask)),
+                    "arrow.clockwise",
+                );
+                add(
+                    format!("Show Info for {}", row.title),
+                    Act::Brew(brew::JobSpec::info(token, &row.title, *cask)),
+                    "info.circle",
+                );
+                if !*cask {
+                    let label = if *pinned { format!("Unpin {}", row.title) } else { format!("Pin {} (skip upgrades)", row.title) };
+                    let sym = if *pinned { "pin.slash" } else { "pin" };
+                    add(label, Act::Brew(brew::JobSpec::pin(token, &row.title, *pinned)), sym);
+                }
+                add(
+                    "Show Dependencies".into(),
+                    Act::Brew(brew::JobSpec::deps(token, &row.title, *cask)),
+                    "list.bullet.indent",
+                );
+                if !*cask {
+                    add(
+                        "Show Installed Dependents (Uses)".into(),
+                        Act::Brew(brew::JobSpec::uses(token, &row.title)),
+                        "arrow.turn.up.right",
+                    );
+                }
+                if !homepage.is_empty() {
+                    add("Open Home Page".into(), Act::OpenUrl(homepage.clone()), "globe");
+                }
+                if let Some(path) = install_path {
+                    add("Show in Finder".into(), Act::Reveal(path.clone()), "folder");
+                }
+                add(format!("Run “{}” in Terminal", unin.display_command()), Act::BrewTerminal(unin.args.clone()), "terminal");
+                add(format!("Copy “{}”", upg.display_command()), Act::Copy(upg.display_command()), "doc.on.doc");
+                return list;
+            }
+            Kind::BrewJob => {
+                let mut list = Vec::new();
+                let mut add = |title: String, act: Act, symbol: &'static str| {
+                    let n = list.len();
+                    list.push(action(n, title, act, symbol));
+                };
+                add("Cancel Running Job".into(), Act::BrewCancel, "xmark.circle");
+                if let Some(job) = s.brew_job.borrow().as_ref() {
+                    let out = job.output();
+                    if !out.trim().is_empty() {
+                        add("Copy Live Output".into(), Act::Copy(out), "doc.on.doc");
+                    }
+                    let cmd = job.spec.display_command();
+                    add(format!("Copy “{cmd}”"), Act::Copy(cmd), "terminal");
+                }
+                return list;
+            }
+            _ => {}
+        }
+
         let primary = match &row.kind {
             Kind::App { .. } if own_bundle().as_deref() == Some(row.id.as_str()) => "Open Settings".to_string(),
             Kind::App { running: true } => format!("Switch to {}", row.title),
@@ -2058,8 +3336,29 @@ impl Controller {
             Kind::Clip { .. } => "Copy".to_string(),
             Kind::File { .. } => format!("Open {}", row.title),
             Kind::Setting { .. } => format!("Open {}", row.title),
-            Kind::Brew { installed: false, .. } => format!("Install {}", row.title),
-            Kind::Brew { .. } => "Open Home Page".to_string(),
+            Kind::Brew { installed, intent, .. } => match intent {
+                BrewIntent::Default if !*installed => format!("Install {}", row.title),
+                BrewIntent::Default => format!("Manage {}", row.title),
+                BrewIntent::Install(_) => format!("Install {}", row.title),
+                BrewIntent::Uninstall { zap: true, .. } => format!("Uninstall & Zap {}", row.title),
+                BrewIntent::Uninstall { .. } => format!("Uninstall {}", row.title),
+                BrewIntent::Reinstall => format!("Reinstall {}", row.title),
+                BrewIntent::Upgrade { .. } => format!("Upgrade {}", row.title),
+                BrewIntent::Info => format!("Show Info for {}", row.title),
+                BrewIntent::Pin => format!("Pin {}", row.title),
+                BrewIntent::Unpin => format!("Unpin {}", row.title),
+                BrewIntent::Cleanup { dry_run: true } => format!("Preview Cleanup for {}", row.title),
+                BrewIntent::Cleanup { .. } => format!("Clean Up {}", row.title),
+                BrewIntent::Deps => format!("Show Dependencies for {}", row.title),
+                BrewIntent::Uses => format!("Show Dependents of {}", row.title),
+            },
+            Kind::BrewNav { .. } => row.title.clone(),
+            Kind::BrewRun { .. } => row.title.clone(),
+            Kind::BrewDone { ok: false, args, .. } => format!("Run “{}” in Terminal", brew::format_command(args)),
+            Kind::BrewDone { output, .. } if !output.is_empty() => "View Output".to_string(),
+            Kind::BrewDone { .. } => "Dismiss".to_string(),
+            Kind::BrewOutput { .. } => "Copy Output".to_string(),
+            Kind::BrewJob => "Cancel Running Job".to_string(),
             Kind::Script { saved, .. } if saved.keep => "Keep Card Open".to_string(),
             Kind::Script { saved, .. } => format!("Run {}", saved.alias),
             Kind::Card { .. } => "Keep Card Open".to_string(),
@@ -2105,17 +3404,102 @@ impl Controller {
                 add("Delete".into(), Act::DeleteClip(id.clone()), "trash");
                 add("Clear Unpinned".into(), Act::ClearClips, "trash");
             }
-            Kind::Brew { token, cask, installed, homepage } => {
-                let job = |verb| Act::Brew { verb, token: token.clone(), title: row.title.clone(), cask: *cask };
+            Kind::Brew { token, cask, installed, pinned, homepage, install_path, intent, .. } => {
                 if *installed {
-                    add(format!("Upgrade {}", row.title), job(brew::Verb::Upgrade), "arrow.up.circle");
-                    add(format!("Uninstall {}", row.title), job(brew::Verb::Uninstall), "trash");
-                } else if !homepage.is_empty() {
+                    if !matches!(intent, BrewIntent::Upgrade { .. }) {
+                        add(format!("Upgrade {}", row.title), Act::Brew(brew::JobSpec::upgrade(token, &row.title, *cask, false)), "arrow.up.circle");
+                    }
+                    if !matches!(intent, BrewIntent::Uninstall { zap: false, .. }) {
+                        add(format!("Uninstall {}", row.title), Act::Brew(brew::JobSpec::uninstall(token, &row.title, *cask, false, false)), "trash");
+                    }
+                    if *cask && !matches!(intent, BrewIntent::Uninstall { zap: true, .. }) {
+                        add(format!("Uninstall & Zap {}", row.title), Act::Brew(brew::JobSpec::uninstall(token, &row.title, true, true, false)), "trash.fill");
+                    }
+                    if !matches!(intent, BrewIntent::Reinstall) {
+                        add(format!("Reinstall {}", row.title), Act::Brew(brew::JobSpec::reinstall(token, &row.title, *cask)), "arrow.clockwise");
+                    }
+                    if !matches!(intent, BrewIntent::Info) {
+                        add("Show Info".into(), Act::Brew(brew::JobSpec::info(token, &row.title, *cask)), "info.circle");
+                    }
+                    if !*cask {
+                        let label = if *pinned { format!("Unpin {}", row.title) } else { format!("Pin {}", row.title) };
+                        let sym = if *pinned { "pin.slash" } else { "pin" };
+                        add(label, Act::Brew(brew::JobSpec::pin(token, &row.title, *pinned)), sym);
+                    }
+                    if let Some(path) = install_path {
+                        add("Show in Finder".into(), Act::Reveal(path.clone()), "folder");
+                    }
+                } else {
+                    if !matches!(intent, BrewIntent::Info) {
+                        add("Show Info".into(), Act::Brew(brew::JobSpec::info(token, &row.title, *cask)), "info.circle");
+                    }
+                    if !matches!(intent, BrewIntent::Deps) {
+                        add("Show Dependencies".into(), Act::Brew(brew::JobSpec::deps(token, &row.title, *cask)), "list.bullet.indent");
+                    }
+                }
+                if !homepage.is_empty() {
                     add("Open Home Page".into(), Act::OpenUrl(homepage.clone()), "globe");
                 }
-                let verb = if *installed { brew::Verb::Upgrade } else { brew::Verb::Install };
-                let line = brew::command_line(verb, token, *cask);
+                let primary_spec = self.brew_spec_for_intent(token, &row.title, *cask, intent);
+                let line = primary_spec.display_command();
+                add(format!("Run “{line}” in Terminal"), Act::BrewTerminal(primary_spec.args), "terminal");
                 add(format!("Copy “{line}”"), Act::Copy(line), "doc.on.doc");
+            }
+            Kind::BrewRun { spec, extra, .. } => {
+                use launcher_core::brew::ServiceAction;
+                match extra {
+                    BrewRunExtra::Cleanup => {
+                        let dry = brew::JobSpec::cleanup(None, true);
+                        add("Preview Cleanup (Dry Run)".into(), Act::Brew(dry), "eye");
+                    }
+                    BrewRunExtra::Autoremove => {
+                        let dry = brew::JobSpec::autoremove(true);
+                        add("Preview Autoremove (Dry Run)".into(), Act::Brew(dry), "eye");
+                    }
+                    BrewRunExtra::Service { name, running, plist } => {
+                        if *running {
+                            add(format!("Restart {name}"), Act::Brew(brew::JobSpec::service(ServiceAction::Restart, Some(name))), "arrow.clockwise");
+                            add(format!("Stop {name}"), Act::Brew(brew::JobSpec::service(ServiceAction::Stop, Some(name))), "stop.circle");
+                        } else {
+                            add(format!("Start {name} (at login)"), Act::Brew(brew::JobSpec::service(ServiceAction::Start, Some(name))), "play.circle");
+                            add(format!("Run {name} (once, no login)"), Act::Brew(brew::JobSpec::service(ServiceAction::Run, Some(name))), "play");
+                            add(format!("Restart {name}"), Act::Brew(brew::JobSpec::service(ServiceAction::Restart, Some(name))), "arrow.clockwise");
+                        }
+                        add(format!("Show Info for {name}"), Act::Brew(brew::JobSpec::info(name, name, false)), "info.circle");
+                        if let Some(path) = plist
+                            && !path.is_empty()
+                        {
+                            add("Show Service Plist in Finder".into(), Act::Reveal(path.clone()), "folder");
+                        }
+                    }
+                    BrewRunExtra::Tap { url, path } => {
+                        if !url.is_empty() {
+                            add("Open on GitHub".into(), Act::OpenUrl(url.clone()), "globe");
+                        }
+                        if !path.is_empty() {
+                            add("Show in Finder".into(), Act::Reveal(path.clone()), "folder");
+                        }
+                    }
+                    BrewRunExtra::None => {}
+                }
+                let line = spec.display_command();
+                add(format!("Run “{line}” in Terminal"), Act::BrewTerminal(spec.args.clone()), "terminal");
+                add(format!("Copy “{line}”"), Act::Copy(line), "doc.on.doc");
+            }
+            Kind::BrewDone { args, output, .. } => {
+                if !output.trim().is_empty() {
+                    add("View Output".into(), Act::BrewShowOutput, "doc.text");
+                    add("Copy Output".into(), Act::Copy(output.clone()), "doc.on.doc");
+                }
+                let line = brew::format_command(args);
+                add(format!("Run “{line}” in Terminal"), Act::BrewTerminal(args.clone()), "terminal");
+                add(format!("Copy “{line}”"), Act::Copy(line), "doc.on.doc");
+                add("Dismiss".into(), Act::BrewDismissDone, "xmark");
+            }
+            Kind::BrewOutput { command, args, .. } => {
+                add(format!("Run “{command}” in Terminal"), Act::BrewTerminal(args.clone()), "terminal");
+                add(format!("Copy “{command}”"), Act::Copy(command.clone()), "doc.on.doc");
+                add("Dismiss Output".into(), Act::BrewDismissDone, "xmark");
             }
             Kind::Setting { url, .. } => add("Copy Link".into(), Act::Copy(url.clone()), "link"),
             Kind::Quit { path: Some(path), force: false } => {
@@ -2192,9 +3576,34 @@ impl Controller {
                     NSWorkspace::sharedWorkspace().openURL(&url);
                 }
             }
-            Act::Brew { verb, token, title, cask } => {
+            Act::Brew(spec) => {
                 self.leave_actions();
-                self.start_brew(*verb, token, title, *cask);
+                self.start_brew(spec.clone());
+            }
+            Act::BrewTerminal(args) => {
+                self.dismiss();
+                if let Err(e) = brew::run_in_terminal(args) {
+                    eprintln!("[rs] brew terminal: {e}");
+                }
+            }
+            Act::BrewCancel => {
+                self.leave_actions();
+                if let Some(job) = s.brew_job.borrow().as_ref() {
+                    job.cancel();
+                }
+                self.present_inner(false);
+            }
+            Act::BrewShowOutput => {
+                self.leave_actions();
+                if let Some(done) = s.brew_done.borrow_mut().as_mut() {
+                    done.show_output = true;
+                }
+                self.present_inner(true);
+            }
+            Act::BrewDismissDone => {
+                self.leave_actions();
+                s.brew_done.borrow_mut().take();
+                self.present_inner(false);
             }
             Act::PinClip(id) => {
                 clipboard::pin(id);
@@ -2278,15 +3687,15 @@ impl Controller {
                 Kind::Value { .. } => format!(" = {}", row.title),
                 Kind::Link { .. } => format!(" — {}", row.title),
                 Kind::Ask { pending: false, .. } => format!(" — {}", row.title),
-                Kind::Ask { .. } | Kind::Answer { .. } | Kind::Notice { .. } | Kind::Action { .. } | Kind::Hint => String::new(),
+                Kind::Ask { .. } | Kind::Answer { .. } | Kind::BrewOutput { .. } | Kind::Notice { .. } | Kind::Action { .. } | Kind::Hint => String::new(),
                 Kind::Script { saved, .. } if saved.keep => " — Keep Card Open".to_string(),
                 Kind::Card { .. } => " — Keep Card Open".to_string(),
                 Kind::Script { .. } => " — Run Script".to_string(),
                 Kind::Quit { .. } => String::new(),
                 Kind::Clip { .. } | Kind::File { .. } => format!(" — {}", row.action()),
                 Kind::Setting { .. } => format!(" — {}", row.action()),
-                Kind::Brew { .. } if row.action().is_empty() => String::new(),
-                Kind::Brew { .. } => format!(" — {}", row.action()),
+                Kind::Brew { .. } | Kind::BrewNav { .. } | Kind::BrewRun { .. } | Kind::BrewJob | Kind::BrewDone { .. } if row.action().is_empty() => String::new(),
+                Kind::Brew { .. } | Kind::BrewNav { .. } | Kind::BrewRun { .. } | Kind::BrewJob | Kind::BrewDone { .. } => format!(" — {}", row.action()),
                 Kind::App { .. } => match completion(&query, &row.title) {
                     Some(rest) => format!("{rest} — {}", row.action()),
                     None => format!(" — {}", row.title),
@@ -2357,7 +3766,7 @@ impl Controller {
                 Kind::Notice { .. } => Subject::Notice,
                 Kind::Clip { .. } => Subject::Clip,
                 Kind::File { .. } => Subject::File,
-                Kind::Brew { .. } => Subject::Brew,
+                Kind::Brew { .. } | Kind::BrewNav { .. } | Kind::BrewRun { .. } | Kind::BrewJob | Kind::BrewDone { .. } | Kind::BrewOutput { .. } => Subject::Brew,
                 Kind::Setting { .. } => Subject::Setting,
                 Kind::Hint => Subject::Nothing,
             },
@@ -2375,6 +3784,13 @@ impl Controller {
         };
         let row = s.rows.borrow().get(s.selected.get()).cloned();
         let Some(row) = row else { return false };
+        if let Kind::BrewNav { fill, .. } = &row.kind {
+            if at_end {
+                self.fill_brew_query(fill);
+                return true;
+            }
+            return false;
+        }
         if !matches!(row.kind, Kind::App { .. }) {
             return false;
         }
@@ -2493,18 +3909,49 @@ impl Controller {
                 }
                 return;
             }
-            Kind::Brew { token, cask, installed: false, .. } => {
-                // Stays open: the first row follows the install.
-                self.start_brew(brew::Verb::Install, token, &row.title, *cask);
+            Kind::Brew { token, cask, installed, intent, .. } => {
+                if *installed && matches!(intent, BrewIntent::Default) {
+                    self.toggle_actions();
+                    return;
+                }
+                let spec = self.brew_spec_for_intent(token, &row.title, *cask, intent);
+                self.start_brew(spec);
                 return;
             }
-            Kind::Brew { homepage, .. } => {
-                if brew::web_address(homepage) {
-                    self.dismiss();
-                    if let Some(url) = NSURL::URLWithString(&ns(homepage)) {
-                        NSWorkspace::sharedWorkspace().openURL(&url);
-                    }
+            Kind::BrewNav { fill, .. } => {
+                self.fill_brew_query(fill);
+                return;
+            }
+            Kind::BrewRun { spec, .. } => {
+                self.start_brew(spec.clone());
+                return;
+            }
+            Kind::BrewJob => {
+                self.toggle_actions();
+                return;
+            }
+            Kind::BrewDone { ok: false, args, .. } => {
+                self.dismiss();
+                if let Err(e) = brew::run_in_terminal(args) {
+                    eprintln!("[rs] brew terminal: {e}");
                 }
+                return;
+            }
+            Kind::BrewDone { output, .. } if !output.trim().is_empty() => {
+                if let Some(done) = s.brew_done.borrow_mut().as_mut() {
+                    done.show_output = true;
+                }
+                self.present_inner(true);
+                return;
+            }
+            Kind::BrewDone { .. } => {
+                s.brew_done.borrow_mut().take();
+                self.present_inner(false);
+                return;
+            }
+            Kind::BrewOutput { text, .. } => {
+                copy_text(text);
+                self.dismiss();
                 return;
             }
             Kind::Hint => return,
@@ -2514,6 +3961,22 @@ impl Controller {
         usage.record(&query, &row.id, now());
         if let Err(e) = store::save(&usage) {
             eprintln!("[rs] could not save usage: {e}");
+        }
+    }
+
+    fn brew_spec_for_intent(&self, token: &str, title: &str, cask: bool, intent: &BrewIntent) -> brew::JobSpec {
+        match intent {
+            BrewIntent::Default => brew::JobSpec::install(token, title, cask, &[]),
+            BrewIntent::Install(flags) => brew::JobSpec::install(token, title, cask, flags),
+            BrewIntent::Uninstall { zap, force } => brew::JobSpec::uninstall(token, title, cask, *zap, *force),
+            BrewIntent::Reinstall => brew::JobSpec::reinstall(token, title, cask),
+            BrewIntent::Upgrade { greedy } => brew::JobSpec::upgrade(token, title, cask, *greedy),
+            BrewIntent::Info => brew::JobSpec::info(token, title, cask),
+            BrewIntent::Pin => brew::JobSpec::pin(token, title, false),
+            BrewIntent::Unpin => brew::JobSpec::pin(token, title, true),
+            BrewIntent::Cleanup { dry_run } => brew::JobSpec::cleanup(Some(token), *dry_run),
+            BrewIntent::Deps => brew::JobSpec::deps(token, title, cask),
+            BrewIntent::Uses => brew::JobSpec::uses(token, title),
         }
     }
 
@@ -2611,11 +4074,18 @@ impl Controller {
                     Kind::Hint if row.id == "script:none" => "applescript",
                     Kind::Notice { .. } => "exclamationmark.triangle",
                     Kind::Clip { .. } => "doc.on.clipboard",
+                    Kind::Brew { outdated: true, .. } => "arrow.up.circle.fill",
+                    Kind::Brew { pinned: true, .. } => "pin.fill",
                     Kind::Brew { installed: true, .. } => "checkmark.circle.fill",
                     Kind::Brew { cask: true, .. } => "macwindow",
                     Kind::Brew { .. } => "shippingbox",
+                    Kind::BrewNav { symbol, .. } | Kind::BrewRun { symbol, .. } => symbol,
+                    Kind::BrewJob => "arrow.triangle.2.circlepath",
+                    Kind::BrewDone { ok: true, .. } => "checkmark.seal",
+                    Kind::BrewDone { ok: false, .. } => "exclamationmark.triangle",
                     Kind::Hint if row.id == "brew:job" || row.id == "brew:wait" => "arrow.triangle.2.circlepath",
-                    Kind::Hint if row.id == "brew:done" => "checkmark.seal",
+                    Kind::Hint if row.id == "brew:done" || row.id == "brew:uptodate" => "checkmark.seal",
+                    Kind::Hint if row.id == "brew:err" => "exclamationmark.triangle",
                     Kind::Hint => "info.circle",
                     _ => "globe",
                 };
@@ -2808,6 +4278,68 @@ impl Controller {
         (wanted.clamp(72.0, limit), wanted > limit)
     }
 
+    fn brew_output_label(&self, text: &str) -> Retained<NSTextField> {
+        let label = NSTextField::wrappingLabelWithString(&ns(text), self.mtm());
+        let font = NSFont::userFixedPitchFontOfSize(12.0).unwrap_or_else(|| NSFont::systemFontOfSize(12.5));
+        label.setFont(Some(&font));
+        label.setTextColor(Some(&strong_label(self.mtm())));
+        label.setSelectable(false);
+        label
+    }
+
+    fn brew_output_height(&self, text: &str) -> (f64, bool) {
+        let trimmed = text.trim();
+        let label = self.brew_output_label(trimmed);
+        let size = label
+            .cell()
+            .map(|c| c.cellSizeForBounds(NSRect::new(NSPoint::ZERO, NSSize::new(Self::ANSWER_WIDTH, 10_000.0))))
+            .unwrap_or(NSSize::new(0.0, 20.0));
+        let (wanted, limit) = (size.height + 54.0, ROW_H * MAX_ROWS as f64);
+        (wanted.clamp(72.0, limit), wanted > limit)
+    }
+
+    fn brew_output_card(&self, row: &Row, title: &str, text: &str, truncated: bool) -> Retained<NSView> {
+        let mtm = self.mtm();
+        const CELL_INSET: f64 = 5.5;
+        let h = row.height();
+        let cell = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::ZERO, NSSize::new(PANEL_W, h)));
+        let frame = NSRect::new(NSPoint::new(18.0 - CELL_INSET, 4.0), NSSize::new(PANEL_W - 36.0, h - 8.0));
+        let card = NSBox::initWithFrame(NSBox::alloc(mtm), frame);
+        card.setBoxType(NSBoxType::Custom);
+        card.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
+        card.setCornerRadius(20.0);
+        card.setBorderWidth(1.0);
+        card.setBorderColor(&NSColor::labelColor().colorWithAlphaComponent(0.2));
+        card.setFillColor(&NSColor::labelColor().colorWithAlphaComponent(0.12));
+        cell.addSubview(&card);
+
+        let top = frame.origin.y + frame.size.height;
+        let note = if truncated {
+            "return copies all · ⌘K terminal or dismiss"
+        } else {
+            "return copies · ⌘K terminal or dismiss"
+        };
+        let heading = NSTextField::labelWithString(&ns(&format!("{title} · {note}")), mtm);
+        heading.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        heading.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        heading.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingTail);
+        heading.setFrame(NSRect::new(NSPoint::new(frame.origin.x + 17.0, top - 26.0), NSSize::new(Self::ANSWER_WIDTH, 15.0)));
+        cell.addSubview(&heading);
+
+        let body = self.brew_output_label(text.trim());
+        let body_h = h - 8.0 - 46.0;
+        if truncated {
+            body.setMaximumNumberOfLines((body_h / 15.0).floor() as isize);
+            body.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingTail);
+        }
+        body.setFrame(NSRect::new(
+            NSPoint::new(frame.origin.x + 17.0, frame.origin.y + 12.0),
+            NSSize::new(Self::ANSWER_WIDTH, body_h),
+        ));
+        cell.addSubview(&body);
+        cell
+    }
+
     fn answer_card(&self, row: &Row, tool: &str, text: &str, truncated: bool) -> Retained<NSView> {
         let mtm = self.mtm();
         const CELL_INSET: f64 = 5.5;
@@ -2922,6 +4454,9 @@ impl Controller {
         }
         if let Kind::Answer { tool, text, truncated, .. } = &row.kind {
             return self.answer_card(row, tool, text, *truncated);
+        }
+        if let Kind::BrewOutput { title, text, truncated, .. } = &row.kind {
+            return self.brew_output_card(row, title, text, *truncated);
         }
         if let Kind::Card { saved, .. } = &row.kind {
             let card = saved.card.as_deref().and_then(cards::get).unwrap_or_default();
@@ -3153,8 +4688,12 @@ fn script_row(saved: scripts::Saved, argument: &str) -> Row {
 }
 
 fn within_budget(mut rows: Vec<Row>) -> Vec<Row> {
-    // Clipboard results can overflow the viewport and scroll.
-    if matches!(rows.first().map(|row| &row.kind), Some(Kind::Clip { .. })) {
+    // Clipboard history, Homebrew lists, and Command-K action lists can
+    // overflow the viewport and scroll smoothly inside the panel.
+    let scrollable = rows.first().is_some_and(|row| {
+        matches!(row.kind, Kind::Clip { .. } | Kind::Action { .. }) || row.id.starts_with("brew:")
+    });
+    if scrollable {
         return rows;
     }
     let mut height = 0.0;
@@ -3335,8 +4874,8 @@ mod tests {
     use super::{Kind, Row, hint, within_budget, zone_offset};
 
     #[test]
-    fn only_clipboard_rows_can_extend_past_the_panel_height() {
-        let rows = (0..9)
+    fn scrollable_lists_can_extend_past_the_panel_height() {
+        let clip_rows = (0..9)
             .map(|index| {
                 let id = index.to_string();
                 Row {
@@ -3347,9 +4886,19 @@ mod tests {
                 }
             })
             .collect();
-        let rows = within_budget(rows);
-        assert_eq!(rows.len(), 9);
-        assert_eq!(rows.last().map(|row| row.id.as_str()), Some("8"));
+        let clip_rows = within_budget(clip_rows);
+        assert_eq!(clip_rows.len(), 9);
+        assert_eq!(clip_rows.last().map(|row| row.id.as_str()), Some("8"));
+
+        let brew_rows: Vec<Row> = (0..20)
+            .map(|index| Row {
+                id: format!("brew:f:pkg-{index}"),
+                title: format!("pkg-{index}"),
+                subtitle: None,
+                kind: Kind::Hint,
+            })
+            .collect();
+        assert_eq!(within_budget(brew_rows).len(), 20);
 
         let other_rows = (0..9).map(|_| hint("other", "Other result")).collect();
         assert_eq!(within_budget(other_rows).len(), 7);
