@@ -25,7 +25,7 @@ Return copies the answer to a sum, conversion or question, and opens a file or f
 
 ## Install with Homebrew
 
-Version 0.3.0 targets Apple silicon and Intel Macs running macOS 14 (Sonoma) or later. Runtime testing on Sonoma is pending. If you're switching from a source install, run `./scripts/uninstall.sh` from your checkout first to remove its login item.
+Version 0.4.0 targets Apple silicon and Intel Macs running macOS 14 (Sonoma) or later. Runtime testing on Sonoma is pending. If you're switching from a source install, run `./scripts/uninstall.sh` from your checkout first to remove its login item.
 
 For a first install, use the project's Homebrew tap.
 
@@ -111,10 +111,10 @@ The list is read from the panes installed on this Mac (their `.searchTerms` file
 
 ### Homebrew
 
-Off until you switch it on. `brew ripgrep` searches every Homebrew formula and cask and lists the best matches, ordered by how well the name matches and then by how many people installed it in the last 30 days. Return installs the selected package and the first row follows the progress; on a package you already have, Return opens its home page. Command-K offers Upgrade, Uninstall, the home page, and the `brew` command to copy.
+Off until you switch it on. Type `brew` for a quick-action dashboard or run commands directly: `brew ripgrep` searches every formula and cask (up to 50 scrollable matches, including locally installed tap packages), `brew install [--cask] <pkg|user/tap/pkg>`, `brew uninstall [--zap]`, `brew list`, `brew outdated`, `brew upgrade`, `brew update`, `brew reinstall`, `brew services`, `brew tap`/`untap`, `brew pin`/`unpin`, `brew leaves`, `brew info`, `brew deps`, `brew uses`, `brew cleanup`, `brew autoremove`, `brew doctor`, `brew config`, and `brew run <args>`. Return installs uninstalled packages and opens the management menu on installed ones; Command-K exposes every action including **Run in Terminal**.
 
-- The catalogue (about 50 MB from formulae.brew.sh) is fetched once a week, only when you use a brew search, by a helper process that boils it down to a 1.6 MB index and exits. The launcher's own memory does not grow.
-- An install that needs your password (some casks) fails rather than hanging; copy the command and run it in Terminal.
+- The catalogue (about 50 MB from formulae.brew.sh) is fetched once a week, only when you use a brew search, by a helper process that boils it down to a 1.6 MB index and exits. Local commands work immediately even offline.
+- Read-only commands (`info`, `doctor`, `deps`, `uses`, `config`, dry runs) display output in an inline card; running jobs can be cancelled, and password-requiring installs offer one-press **Run in Terminal**.
 - `rusty-spotlight --brew git` prints how packages rank for a query.
 
 ### Scripts

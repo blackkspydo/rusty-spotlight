@@ -35,6 +35,30 @@
   </div>
 
   <main>
+    <section class="day" id="v0-4-0">
+      <p class="date">6 December 2026 · Version 0.4.0</p>
+      <h2>Full Homebrew control, inline output, and scrollable results</h2>
+      <p class="lead">Run Homebrew commands directly from the launcher, manage installed formulae, casks, services, and taps, read output inline, and scroll past seven rows.</p>
+      <div class="tile list">
+        <article class="entry">
+          <span class="kind">New</span>
+          <div>
+            <h3>Full Homebrew CLI controls</h3>
+            <p>Type <code>brew</code> for a quick-action dashboard with live installed and tap counts, or run commands directly: <code>brew install [--cask]</code> (including third-party <code>user/tap/pkg</code> specs), <code>brew uninstall [--zap]</code>, <code>brew list</code>, <code>brew outdated</code>, <code>brew upgrade</code>, <code>brew update</code>, <code>brew reinstall</code>, <code>brew services</code>, <code>brew tap</code>/<code>untap</code>, <code>brew pin</code>/<code>unpin</code>, <code>brew leaves</code>, <code>brew info</code>, <code>brew deps</code>, <code>brew uses</code>, <code>brew cleanup</code>, <code>brew autoremove</code>, <code>brew doctor</code>, <code>brew config</code>, and <code>brew run</code>.</p>
+            <p>Pressing Return on any installed package opens its full management menu (Upgrade, Uninstall, Uninstall &amp; Zap for casks, Reinstall, Show Info, Pin/Unpin, Dependencies, Dependents, Reveal in Finder, Open Home Page, and Run in Terminal). Read-only commands display output in a monospaced card inside the panel, running jobs can be cancelled, and commands that need your password offer one-press Run in Terminal.</p>
+          </div>
+        </article>
+
+        <article class="entry">
+          <span class="kind">Improved</span>
+          <div>
+            <h3>Scrollable Homebrew lists and action menus</h3>
+            <p>Homebrew searches (up to 50 matches), installed/outdated/services/tap lists, and Command-K action menus now scroll past seven rows with a scrollbar, keeping your scroll position steady while background jobs report progress.</p>
+          </div>
+        </article>
+      </div>
+    </section>
+
     <section class="day" id="v0-3-0">
       <p class="date">1 December 2026 · Version 0.3.0</p>
       <h2>Pick your AI model, and scroll your clipboard history</h2>
