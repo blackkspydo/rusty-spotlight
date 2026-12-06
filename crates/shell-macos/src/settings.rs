@@ -1647,9 +1647,9 @@ fn plugin_pane(index: usize, meta: &crate::plugins::Meta, mtm: MainThreadMarker)
         }
         "brew" => {
             let (brew_key, brew_note) = shortcut(&mut f, sel!(recordBrew:), BREW_HINT);
-            f.row("", &label("Return installs the selected package. Command-K offers Upgrade, Uninstall, the home page, and the command to copy.", 12.0, true, mtm), PANE_W - PANE_LABEL_W - 42.0, 32.0);
+            f.row("", &label("Type “brew” for quick actions, or run commands directly: list, outdated, install [--cask], uninstall [--zap], upgrade, update, services, tap, pin, info, cleanup, autoremove, doctor, deps, uses, config.", 12.0, true, mtm), PANE_W - PANE_LABEL_W - 42.0, 48.0);
             f.gap(8.0);
-            f.note("Results are ordered by how well the name matches, then by installs over the last 30 days, from Homebrew’s public figures. An install that needs your password has to be run in Terminal.");
+            f.note("Return installs uninstalled packages and opens management actions on installed ones; Command-K reveals all actions including Run in Terminal for commands that need your password. Results scroll past seven rows.");
             CONTROLS.with_borrow_mut(|c| {
                 c.brew_key = Some(brew_key);
                 c.brew_note = Some(brew_note);
