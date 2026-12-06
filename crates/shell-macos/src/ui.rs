@@ -2137,7 +2137,7 @@ impl Controller {
         if let Some(job) = s.brew_job.borrow().as_ref() {
             let line = job.last_line();
             let sub = if line.is_empty() {
-                format!("{} · press ↑ then Return to cancel", job.spec.display_command())
+                format!("{} · Return or ⌘K to cancel", job.spec.display_command())
             } else {
                 line
             };
@@ -2904,6 +2904,10 @@ impl Controller {
     fn start_brew(&self, spec: brew::JobSpec) {
         let s = self.ivars();
         if s.brew_job.borrow().is_some() {
+            // A job is already running: jump back to its progress row at the top so the user sees it.
+            s.selected.set(0);
+            self.reload();
+            self.update_completion();
             return;
         }
         s.brew_done.borrow_mut().take();
@@ -2928,7 +2932,14 @@ impl Controller {
                 });
             }
         }
-        self.present_inner(false);
+        // Always scroll to and highlight row 0 (`brew:job` or error `brew:done`)
+        // so starting a command from further down the list gives immediate feedback.
+        self.present_inner(true);
+        if s.rows.borrow().first().is_some_and(|r| r.id == "brew:job" || r.id == "brew:done") {
+            s.selected.set(0);
+            self.reload();
+            self.update_completion();
+        }
     }
 
     /// Called by the brew timer: follow a job's output, finish async queries,
@@ -2936,6 +2947,7 @@ impl Controller {
     fn poll_brew(&self) {
         let s = self.ivars();
         let mut repaint = false;
+        let mut focus_top = false;
 
         let ended = s.brew_job.borrow().as_ref().and_then(|job| {
             job.finished().map(|ok| {
@@ -2966,9 +2978,9 @@ impl Controller {
             } else if ok {
                 let show_output = spec.show_output && !output.trim().is_empty();
                 let detail = if !output.trim().is_empty() && !show_output {
-                    "Done · press ↑ then Return to inspect output".into()
+                    "Done · Return to inspect output".into()
                 } else {
-                    String::new()
+                    "Done · Return to dismiss".into()
                 };
                 BrewDone {
                     ok: true,
@@ -2980,11 +2992,11 @@ impl Controller {
                 }
             } else {
                 let detail = if needs_sudo {
-                    format!("Password required — press ↑ then Return to run “{cmd_str}” in Terminal")
+                    format!("Password required — Return to run “{cmd_str}” in Terminal")
                 } else if !last.is_empty() {
-                    format!("{last} · press ↑ then Return for Terminal")
+                    format!("{last} · Return for Terminal")
                 } else {
-                    format!("Press ↑ then Return to run “{cmd_str}” in Terminal")
+                    format!("Return to run “{cmd_str}” in Terminal")
                 };
                 BrewDone {
                     ok: false,
@@ -2995,6 +3007,7 @@ impl Controller {
                     show_output: spec.show_output && !needs_sudo,
                 }
             };
+            focus_top = outcome.show_output || !outcome.ok || s.selected.get() == 0;
             *s.brew_done.borrow_mut() = Some(outcome);
 
             if let Some(data) = s.brew_data.borrow_mut().as_mut() {
@@ -3041,12 +3054,21 @@ impl Controller {
             timer.invalidate();
         }
         if repaint && self.showing_brew() {
-            let visible = s.scroll.documentVisibleRect();
-            let browsing = !s.table.rowsInRect(visible).contains(s.selected.get());
-            self.present_inner(false);
-            // Don't yank a manually scrolled list back while a job prints progress.
-            if browsing {
-                s.table.scrollPoint(visible.origin);
+            if focus_top {
+                self.present_inner(true);
+                if s.rows.borrow().first().is_some_and(|r| matches!(r.id.as_str(), "brew:done" | "brew:output")) {
+                    s.selected.set(0);
+                    self.reload();
+                    self.update_completion();
+                }
+            } else {
+                let visible = s.scroll.documentVisibleRect();
+                let browsing = !s.table.rowsInRect(visible).contains(s.selected.get());
+                self.present_inner(false);
+                // Don't yank a manually scrolled list back while a job prints progress.
+                if browsing {
+                    s.table.scrollPoint(visible.origin);
+                }
             }
         }
     }
