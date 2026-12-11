@@ -25,7 +25,7 @@ Return copies the answer to a sum, conversion or question, and opens a file or f
 
 ## Install with Homebrew
 
-Version 0.4.1 targets Apple silicon and Intel Macs running macOS 14 (Sonoma) or later. Runtime testing on Sonoma is pending. If you're switching from a source install, run `./scripts/uninstall.sh` from your checkout first to remove its login item.
+Version 0.4.2 targets Apple silicon and Intel Macs running macOS 14 (Sonoma) or later. Runtime testing on Sonoma is pending. If you're switching from a source install, run `./scripts/uninstall.sh` from your checkout first to remove its login item.
 
 For a first install, use the project's Homebrew tap.
 

@@ -174,6 +174,14 @@ fn show_mode(mode: hotkey::Mode) {
 }
 
 fn main() {
+    // Strip Electron's node-mode override if Rusty Spotlight was launched from
+    // an Electron-based terminal/IDE (VS Code, Cursor, T3 Code), so child apps
+    // launched via NSWorkspace never inherit it and exit immediately.
+    // SAFETY: called on the main thread before any background threads exist.
+    unsafe {
+        std::env::remove_var("ELECTRON_RUN_AS_NODE");
+    }
+
     let args: Vec<String> = std::env::args().collect();
     if diagnostics(&args) {
         return;

@@ -35,6 +35,28 @@
   </div>
 
   <main>
+    <section class="day" id="v0-4-2">
+      <p class="date">11 December 2026 · Version 0.4.2</p>
+      <h2>Cleaner app switching and Electron launch fix</h2>
+      <div class="tile list">
+        <article class="entry">
+          <span class="kind">Fixed</span>
+          <div>
+            <h3>Switch directly to running apps without opening duplicate windows</h3>
+            <p>Selecting an app that is already running with an open window (including on another Space) now activates it directly instead of sending a reopen event, preventing Electron apps such as Hermes Agent from opening a new window each time you switch to them.</p>
+          </div>
+        </article>
+
+        <article class="entry">
+          <span class="kind">Fixed</span>
+          <div>
+            <h3>Strip <code>ELECTRON_RUN_AS_NODE</code> on startup</h3>
+            <p>When Rusty Spotlight is started from inside an Electron IDE or terminal, it clears <code>ELECTRON_RUN_AS_NODE</code> so Electron apps launched from the panel never inherit node-only mode and exit immediately.</p>
+          </div>
+        </article>
+      </div>
+    </section>
+
     <section class="day" id="v0-4-1">
       <p class="date">6 December 2026 · Version 0.4.1</p>
       <h2>Immediate progress feedback for Homebrew jobs</h2>

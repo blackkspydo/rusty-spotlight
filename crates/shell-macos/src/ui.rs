@@ -17,7 +17,7 @@ use objc2::runtime::{AnyClass, AnyObject, Sel};
 use objc2::AnyThread;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSBackgroundStyle, NSBackingStoreType, NSBezierPath, NSBox, NSBoxType, NSColor, NSControl,
+    NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy, NSApplicationDelegate, NSBackgroundStyle, NSBackingStoreType, NSBezierPath, NSBox, NSBoxType, NSColor, NSControl,
     NSControlTextEditingDelegate, NSEvent, NSEventModifierFlags, NSFloatingWindowLevel, NSFocusRingType, NSFont,
     NSFontWeightMedium, NSImage, NSImageScaling, NSImageView,
     NSModalPanelWindowLevel, NSPanel, NSPasteboard, NSPasteboardTypeString, NSPopUpMenuWindowLevel, NSScreen, NSScreenSaverWindowLevel,
@@ -3847,12 +3847,18 @@ impl Controller {
                 crate::settings::show(self);
             }
             Kind::App { .. } => {
-                // Hide first, then ask the system to open; never wait for the app.
+                // Hide first, then switch to an already-running app with a live
+                // window directly (avoiding LaunchServices' kAEReopenApplication
+                // event, which causes some Electron apps to open a duplicate
+                // window). Fall back to openApplicationAtURL to launch the app
+                // or reopen a window when none are open.
                 self.dismiss();
-                let url = NSURL::fileURLWithPath(&ns(&row.id));
-                let config = NSWorkspaceOpenConfiguration::configuration();
-                NSWorkspace::sharedWorkspace()
-                    .openApplicationAtURL_configuration_completionHandler(&url, &config, None);
+                if !switch_to_running_app(&row.id) {
+                    let url = NSURL::fileURLWithPath(&ns(&row.id));
+                    let config = NSWorkspaceOpenConfiguration::configuration();
+                    NSWorkspace::sharedWorkspace()
+                        .openApplicationAtURL_configuration_completionHandler(&url, &config, None);
+                }
                 LAUNCH_GRACE.set(Some(std::time::Instant::now() + std::time::Duration::from_secs(4)));
             }
             Kind::Link { url } => {
@@ -4568,6 +4574,112 @@ impl Controller {
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> *mut AnyObject;
+}
+
+/// Whether `pid` owns a live normal window (on screen or in another Space,
+/// excluding hidden tray windows, overlays, and thin menu-bar strips).
+fn has_live_window(pid: i32) -> bool {
+    const OPTION_ALL: u32 = 0;
+    unsafe {
+        let list = CGWindowListCopyWindowInfo(OPTION_ALL, 0);
+        if list.is_null() {
+            return false;
+        }
+        let list = Retained::from_raw(list).expect("non-null");
+        let list: &objc2_foundation::NSArray<objc2_foundation::NSDictionary<NSString, AnyObject>> =
+            &*(Retained::as_ptr(&list) as *const _);
+        let k_pid = ns("kCGWindowOwnerPID");
+        let k_layer = ns("kCGWindowLayer");
+        let k_alpha = ns("kCGWindowAlpha");
+        let k_num = ns("kCGWindowNumber");
+        let k_onscreen = ns("kCGWindowIsOnscreen");
+        let k_bounds = ns("kCGWindowBounds");
+        let k_w = ns("Width");
+        let k_h = ns("Height");
+
+        for info in list.iter() {
+            let owner = info
+                .objectForKey(&k_pid)
+                .and_then(|n| n.downcast::<NSNumber>().ok())
+                .map(|n| n.intValue());
+            if owner != Some(pid) {
+                continue;
+            }
+            let layer = info
+                .objectForKey(&k_layer)
+                .and_then(|n| n.downcast::<NSNumber>().ok())
+                .map(|n| n.integerValue());
+            if layer != Some(0) {
+                continue;
+            }
+            let alpha = info
+                .objectForKey(&k_alpha)
+                .and_then(|n| n.downcast::<NSNumber>().ok())
+                .map(|n| n.doubleValue())
+                .unwrap_or(0.0);
+            if alpha <= 0.0 {
+                continue;
+            }
+            let (w, h) = info
+                .objectForKey(&k_bounds)
+                .and_then(|b| b.downcast::<objc2_foundation::NSDictionary>().ok())
+                .map(|b| {
+                    let dict: &objc2_foundation::NSDictionary<NSString, AnyObject> =
+                        &*(Retained::as_ptr(&b) as *const _);
+                    let w = dict.objectForKey(&k_w).and_then(|n| n.downcast::<NSNumber>().ok()).map(|n| n.doubleValue()).unwrap_or(0.0);
+                    let h = dict.objectForKey(&k_h).and_then(|n| n.downcast::<NSNumber>().ok()).map(|n| n.doubleValue()).unwrap_or(0.0);
+                    (w, h)
+                })
+                .unwrap_or((0.0, 0.0));
+            if w <= 40.0 || h <= 40.0 {
+                continue;
+            }
+            let onscreen = info
+                .objectForKey(&k_onscreen)
+                .and_then(|n| n.downcast::<NSNumber>().ok())
+                .is_some_and(|n| n.boolValue());
+            if onscreen {
+                return true;
+            }
+            let wid = info
+                .objectForKey(&k_num)
+                .and_then(|n| n.downcast::<NSNumber>().ok())
+                .map(|n| n.integerValue());
+            if let Some(wid) = wid
+                && crate::spaces::of_window(wid).is_some_and(|sp| !sp.is_empty())
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Switch directly to an already-running app if it is hidden or has a live
+/// window (including on another Space). Returns `false` when the app isn't
+/// running or has no live windows so the caller can launch/reopen it.
+fn switch_to_running_app(bundle_path: &str) -> bool {
+    for app in NSWorkspace::sharedWorkspace().runningApplications().iter() {
+        if app.activationPolicy() != NSApplicationActivationPolicy::Regular {
+            continue;
+        }
+        let Some(path) = app.bundleURL().and_then(|u| u.path()) else { continue };
+        if path.to_string() != bundle_path {
+            continue;
+        }
+        let pid = app.processIdentifier();
+        if app.isHidden() || has_live_window(pid) {
+            if app.isHidden() {
+                app.unhide();
+            }
+            #[allow(deprecated)]
+            let ok = app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+            if ok {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Whether the window server has this window on screen now, in the Space in use.
