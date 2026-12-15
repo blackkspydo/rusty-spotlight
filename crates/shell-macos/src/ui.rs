@@ -530,6 +530,7 @@ pub struct State {
     #[allow(dead_code)] // kept alive here; laid out once at build
     content: Retained<NSView>,
     field: Retained<NSTextField>,
+    glyph: Option<Retained<NSImageView>>,
     completion: Retained<NSTextField>,
     /// The selected result's icon at the trailing edge of the field, as Spotlight shows.
     field_icon: Retained<NSImageView>,
@@ -888,21 +889,19 @@ impl Controller {
                     unsafe { NSFontWeightMedium },
                 );
                 g.imageWithSymbolConfiguration(&config)
+            })
+            .map(|glyph| {
+                let view = NSImageView::imageViewWithImage(&glyph, mtm);
+                view.setImageScaling(NSImageScaling::ScaleNone);
+                view.setFrame(NSRect::new(NSPoint::new(17.0, MAX_H - FIELD_H + (FIELD_H - 32.0) / 2.0), NSSize::new(32.0, 32.0)));
+                content.addSubview(&view);
+                view
             });
-        if let Some(glyph) = glyph {
-            let view = NSImageView::imageViewWithImage(&glyph, mtm);
-            view.setContentTintColor(Some(&NSColor::labelColor().colorWithAlphaComponent(0.62)));
-            view.setImageScaling(NSImageScaling::ScaleNone);
-            view.setFrame(NSRect::new(NSPoint::new(17.0, MAX_H - FIELD_H + (FIELD_H - 32.0) / 2.0), NSSize::new(32.0, 32.0)));
-            content.addSubview(&view);
-        }
 
         // Inline completion (DS-3a): drawn after the typed text, not editable.
         let completion = NSTextField::labelWithString(&ns(""), mtm);
         completion.setFont(Some(&NSFont::systemFontOfSize(25.0)));
-        completion.setTextColor(Some(&NSColor::labelColor().colorWithAlphaComponent(0.72)));
         completion.setDrawsBackground(true);
-        completion.setBackgroundColor(Some(&NSColor::labelColor().colorWithAlphaComponent(0.17)));
         completion.setWantsLayer(true);
         unsafe {
             let layer: Option<Retained<AnyObject>> = msg_send![&*completion, layer];
@@ -990,6 +989,7 @@ impl Controller {
             shadow,
             content,
             field,
+            glyph,
             completion,
             field_icon,
             measure,
@@ -1045,9 +1045,30 @@ impl Controller {
             let _: () = msg_send![&*s.table, setTarget: delegate];
             s.table.setAction(Some(sel!(rowClicked:)));
         }
+        this.sync_appearance();
         this.reload_config(true);
         this.layout(0.0, false);
         this
+    }
+
+    /// Re-apply colours on the persistent search bar views for the current
+    /// Light / Dark appearance. `strong_label` and `colorWithAlphaComponent`
+    /// resolve to static colours at call time, so views built at launch would
+    /// otherwise stay frozen in whichever appearance macOS was using then.
+    fn sync_appearance(&self) {
+        let s = self.ivars();
+        let ink = strong_label(self.mtm());
+        s.field.setTextColor(Some(&ink));
+        if let Some(editor) = s.field.currentEditor() {
+            if let Ok(editor) = editor.downcast::<NSTextView>() {
+                editor.setTextColor(Some(&ink));
+            }
+        }
+        if let Some(glyph) = &s.glyph {
+            glyph.setContentTintColor(Some(&ink.colorWithAlphaComponent(0.62)));
+        }
+        s.completion.setTextColor(Some(&ink.colorWithAlphaComponent(0.72)));
+        s.completion.setBackgroundColor(Some(&ink.colorWithAlphaComponent(0.17)));
     }
 
     // ------------------------------------------------------------ show / hide
@@ -1095,6 +1116,7 @@ impl Controller {
         RETAKES.set(0);
         s.field.setStringValue(&ns(""));
         s.query.borrow_mut().clear();
+        self.sync_appearance();
         self.place();
         self.present();
         self.order_front_here();
@@ -4337,8 +4359,9 @@ impl Controller {
         card.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
         card.setCornerRadius(20.0);
         card.setBorderWidth(1.0);
-        card.setBorderColor(&NSColor::labelColor().colorWithAlphaComponent(0.2));
-        card.setFillColor(&NSColor::labelColor().colorWithAlphaComponent(0.12));
+        let ink = strong_label(mtm);
+        card.setBorderColor(&ink.colorWithAlphaComponent(0.2));
+        card.setFillColor(&ink.colorWithAlphaComponent(0.12));
         cell.addSubview(&card);
 
         let top = frame.origin.y + frame.size.height;
@@ -4379,8 +4402,9 @@ impl Controller {
         card.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
         card.setCornerRadius(20.0);
         card.setBorderWidth(1.0);
-        card.setBorderColor(&NSColor::labelColor().colorWithAlphaComponent(0.2));
-        card.setFillColor(&NSColor::labelColor().colorWithAlphaComponent(0.12));
+        let ink = strong_label(mtm);
+        card.setBorderColor(&ink.colorWithAlphaComponent(0.2));
+        card.setFillColor(&ink.colorWithAlphaComponent(0.12));
         cell.addSubview(&card);
 
         let top = frame.origin.y + frame.size.height;
@@ -4423,8 +4447,9 @@ impl Controller {
         card.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
         card.setCornerRadius(20.0);
         card.setBorderWidth(1.0);
-        card.setBorderColor(&NSColor::labelColor().colorWithAlphaComponent(0.2));
-        card.setFillColor(&NSColor::labelColor().colorWithAlphaComponent(0.12));
+        let ink = strong_label(mtm);
+        card.setBorderColor(&ink.colorWithAlphaComponent(0.2));
+        card.setFillColor(&ink.colorWithAlphaComponent(0.12));
         card.setContentViewMargins(NSSize::new(0.0, 0.0));
         cell.addSubview(&card);
 
@@ -4451,7 +4476,7 @@ impl Controller {
         key.setTextColor(Some(&NSColor::labelColor()));
         key.setAlignment(objc2_app_kit::NSTextAlignment::Center);
         key.setDrawsBackground(true);
-        key.setBackgroundColor(Some(&NSColor::labelColor().colorWithAlphaComponent(0.2)));
+        key.setBackgroundColor(Some(&ink.colorWithAlphaComponent(0.2)));
         key.setWantsLayer(true);
         unsafe {
             let layer: Option<Retained<AnyObject>> = msg_send![&*key, layer];
@@ -4513,7 +4538,7 @@ impl Controller {
             key.setTextColor(Some(&NSColor::labelColor()));
             key.setAlignment(objc2_app_kit::NSTextAlignment::Center);
             key.setDrawsBackground(true);
-            key.setBackgroundColor(Some(&NSColor::labelColor().colorWithAlphaComponent(0.2)));
+            key.setBackgroundColor(Some(&strong_label(mtm).colorWithAlphaComponent(0.2)));
             key.setWantsLayer(true);
             unsafe {
                 let layer: Option<Retained<AnyObject>> = msg_send![&*key, layer];
